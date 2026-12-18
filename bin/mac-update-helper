@@ -1,0 +1,365 @@
+#!/bin/zsh -f
+# mac-update-helper — the one step mac-update cannot take by itself: running a vendor's
+# installer (.pkg) as root with nobody at the keyboard.
+#
+#   sudo mac-update-helper install     from a checkout of the repository: copies this script and
+#                                      the allowlist to where only root can change them and
+#                                      loads the LaunchDaemon; run again after a change
+#   sudo mac-update-helper uninstall   stops the daemon and removes all of it but the log
+#   mac-update-helper serve            what launchd runs, as root, for every connection to
+#                                      the socket: one request, one package, one answer
+#
+# What it will do for whoever connects: install a package that Gatekeeper accepts as notarized,
+# that is signed with the Developer ID of the vendor the allowlist names for that cask, and that
+# is not older than the last one installed for it. Nothing else: no command, no path and no
+# option comes from the other side.
+#
+# Everything from the other side of the socket is untrusted — it is whatever runs under the
+# owner's account. So:
+# - the request is one line, `v1 <cask> <bytes>`, checked letter by letter, and then the package
+#   itself, byte for byte. The helper never opens a path it was given: there is none to give.
+#   The bytes land in a folder only root can read, and that copy is what is verified and then
+#   installed, so nothing can be swapped between the check and the install;
+# - the cask must be in the allowlist, a file only root can change: cask → Team ID;
+# - `spctl` must accept the copy as a notarized Developer ID installer and `pkgutil` must find
+#   its signature valid; both must name the pinned Team ID;
+# - the signature's timestamp must not be earlier than that of the package installed before
+#   (at `install`, of the one Homebrew keeps in its Caskroom): an old installer of the same
+#   vendor, with holes since closed, is refused;
+# - the socket belongs to the account that installed the helper, mode 600.
+#
+# Run by root it takes every path and tool from the lines below and nothing from the
+# environment. Run by anyone else it is a test: it works under $MAC_UPDATE_TEST_ROOT with the
+# stand-ins of $MAC_UPDATE_TEST_BIN, and can do there what that account could do anyway.
+
+emulate -LR zsh
+setopt pipe_fail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+umask 022
+
+SELF=${0:A}
+LABEL=tech.morgunov.mac-update-helper
+MAX_BYTES=$(( 4 * 1024 * 1024 * 1024 ))   # no installer comes near; a request for more is refused
+REQUEST_WAIT=20      # seconds for each byte of the request line
+RECEIVE_WAIT=60      # seconds without a byte before the package is given up
+RECEIVE_LIMIT=900    # seconds for the whole package
+INSTALL_LIMIT=1800   # seconds for the vendor's installer
+
+R= TOOLS= WANT_UID=0
+if (( EUID )); then
+  R=${MAC_UPDATE_TEST_ROOT:-} TOOLS=${MAC_UPDATE_TEST_BIN:-} WANT_UID=$EUID
+  if [[ $R != /* ]]; then
+    print -u2 "mac-update-helper works as root: sudo $SELF install"
+    exit 1
+  fi
+fi
+
+PROGRAM=$R/Library/PrivilegedHelperTools/$LABEL
+PLIST=$R/Library/LaunchDaemons/$LABEL.plist
+DIR=$R/var/db/$LABEL            # allowlist, owner, floor/, lock (readable); work/ (root only)
+LOG=$R/Library/Logs/$LABEL.log
+SOCK=$R/var/run/$LABEL.sock
+CASKROOMS=($R/opt/homebrew/Caskroom $R/usr/local/Caskroom)
+
+tool() {  # $1 — a system tool; REPLY — it, or in a test its stand-in
+  REPLY=$1
+  [[ -n $TOOLS && -x $TOOLS/${1:t} ]] && REPLY=$TOOLS/${1:t}
+  return 0
+}
+tool /usr/sbin/pkgutil;   PKGUTIL=$REPLY
+tool /usr/sbin/spctl;     SPCTL=$REPLY
+tool /usr/sbin/installer; INSTALLER=$REPLY
+tool /bin/launchctl;      LAUNCHCTL=$REPLY
+tool /usr/bin/timeout;    TIMEOUT=$REPLY
+
+TOKEN_RE='^[a-z0-9][a-z0-9+._@-]{0,79}$'
+TEAM_RE='^[A-Z0-9]{10}$'
+
+note() { print -r -- "$(date '+%F %T') [$$] $*" >> $LOG }
+
+own() {  # $1 — a path, $2 — d or f: is it that, root's, and closed to everybody else?
+  local s
+  s=$(stat -f '%u %Lp %HT' -- $1 2>/dev/null) || return 1
+  local -a p=(${=s})
+  [[ $p[1] == $WANT_UID ]] || return 1
+  (( (8#$p[2] & 8#022) == 0 )) || return 1
+  if [[ $2 == d ]]; then [[ ${p[3,-1]} == Directory ]]; else [[ ${p[3,-1]} == 'Regular File' ]]; fi
+}
+
+pinned() {  # $1 — a cask; REPLY — the Team ID the allowlist pins for it
+  local t id rest
+  REPLY=
+  own $DIR d && own $DIR/floor d && own $DIR/allowlist f || return 2
+  while read -r t id rest; do
+    [[ $t == $1 ]] || continue
+    [[ $id =~ $TEAM_RE ]] || return 1
+    REPLY=$id
+    return 0
+  done < $DIR/allowlist
+  return 1
+}
+
+busy() {  # takes the helper's lock for as long as this process lives; fails when another holds it
+  [[ ! -L $DIR/lock ]] && { : >> $DIR/lock } 2>/dev/null && own $DIR/lock f || return 1
+  zsystem flock -t 0 $DIR/lock 2>/dev/null
+}
+
+check_package() {  # $1 — a package file, $2 — the Team ID it must be signed with
+  # 0: REPLY — the second its signature was timestamped. Otherwise REPLY says why not.
+  # Whether the package is to be trusted is decided by the two tools' exit codes; their text is
+  # read only after that, for the Team ID and the timestamp, so a name somebody put into a
+  # certificate of their own making is never looked at.
+  local out line origin= notarized=0 id= cert= stamp= chain=0
+  local -a lines
+  out=$($SPCTL --assess --type install -vv $1 2>&1) || { REPLY="Gatekeeper does not accept the package"; return 1 }
+  for line in "${(@f)out}"; do
+    case $line in
+      'source=Notarized Developer ID') notarized=1 ;;
+      override=*) REPLY="Gatekeeper is switched off on this Mac"; return 1 ;;
+      origin=*) [[ -z $origin ]] || { REPLY="Gatekeeper names two signers"; return 1 }; origin=$line ;;
+    esac
+  done
+  (( notarized )) || { REPLY="the package is not notarized"; return 1 }
+  # The Team ID is the last bracket of the name Apple put into the certificate.
+  [[ $origin =~ '^origin=Developer ID Installer: .+ \(([A-Z0-9]{10})\)$' ]] || { REPLY="not signed with a Developer ID for installers"; return 1 }
+  id=$match[1]
+
+  out=$($PKGUTIL --check-signature $1 2>&1) || { REPLY="the package's signature is not valid"; return 1 }
+  # pkgutil's own lines come first; from «Certificate Chain:» on, the lines carry names out of
+  # the certificates. The signer is the first certificate.
+  lines=("${(@f)out}")
+  for line in $lines; do
+    if (( chain )); then cert=$line; break; fi
+    case $line in
+      '   Certificate Chain:') chain=1 ;;
+      '   Status: '*) [[ $line == '   Status: signed by a developer certificate issued by Apple for distribution' ]] || { REPLY="the package's signature is not Apple's Developer ID"; return 1 }; notarized=2 ;;
+      '   Signed with a trusted timestamp on: '*) stamp=${line#*on: } ;;
+    esac
+  done
+  (( notarized == 2 )) || { REPLY="pkgutil does not say the package is signed"; return 1 }
+  [[ $cert =~ '^ +1\. Developer ID Installer: .+ \(([A-Z0-9]{10})\)$' && $match[1] == $id ]] || { REPLY="the two checks of the signature disagree"; return 1 }
+  [[ $id == $2 ]] || { REPLY="signed by team $id, the allowlist pins $2"; return 1 }
+  [[ $stamp =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} \+0000$' ]] || { REPLY="the signature carries no trusted timestamp"; return 1 }
+  REPLY=$(date -j -u -f '%Y-%m-%d %H:%M:%S %z' $stamp +%s 2>/dev/null) && [[ $REPLY == <1-> ]] || { REPLY="the signature's timestamp cannot be read"; return 1 }
+}
+
+serve() {
+  local header= c token= size id floor=0 stamp left n=0 rc pkg= name= home=
+  local -a limit
+  # launchd hands the connection over as stdin, stdout and stderr; only answers go back.
+  { : >> $LOG } 2>/dev/null && exec 2>> $LOG || exec 2> /dev/null
+  trap '' PIPE   # the other side may be gone by the time there is an answer
+  refuse() { print -r -- "refused: $*"; note "refused${token:+ $token}: $*"; exit 1 }
+
+  zmodload zsh/system || refuse "this zsh cannot read a package"
+  # The request line, a byte at a time: not one byte of the package is read with it, and a
+  # line that never ends is given up at 120.
+  while (( $#header <= 120 )); do
+    sysread -t $REQUEST_WAIT -s 1 c || refuse "no request"
+    [[ $c == $'\n' ]] && break
+    header+=$c
+  done
+  (( $#header <= 120 )) && [[ $header =~ '^v1 ([^ ]+) ([0-9]{1,12})$' ]] || refuse "not a request"
+  # A regular expression stops reading at a zero byte; the comparison does not.
+  [[ $header == "v1 $match[1] $match[2]" ]] || refuse "not a request"
+  size=$match[2]
+  [[ $match[1] =~ $TOKEN_RE ]] || refuse "not a cask's name"
+  token=$match[1]
+  pinned $token; rc=$?
+  (( rc == 2 )) && refuse "the allowlist is not root's own — install the helper again"
+  (( rc )) && refuse "the cask is not in the allowlist"
+  id=$REPLY
+  (( size > 0 && size <= MAX_BYTES )) || refuse "no package of that size is taken"
+
+  own $DIR/work d && [[ $(stat -f %Lp $DIR/work) == 700 ]] || refuse "the helper's work folder is not root's own — install the helper again"
+  # One package at a time. The lock is the kernel's: it goes with this process and with nothing
+  # else, so there is no stale one to break and no moment when two hold it — the copy below
+  # cannot be replaced by a second request between its check and its install.
+  busy || refuse "busy with another package"
+  pkg=$DIR/work/$token.pkg
+  HELD=$pkg
+
+  # The package, byte for byte, into the folder only root reads.
+  rm -rf $DIR/work/*(DN)
+  ( umask 077; : > $pkg ) || refuse "no room for the package"
+  exec 3> $pkg
+  left=$size
+  SECONDS=0
+  while (( left > 0 && SECONDS < RECEIVE_LIMIT )); do
+    n=0
+    sysread -t $RECEIVE_WAIT -s $(( left < 1048576 ? left : 1048576 )) -c n -o 3 || break
+    (( n > 0 )) || break
+    (( left -= n ))
+  done
+  exec 3>&-
+  (( left == 0 )) || refuse "the package did not arrive whole"
+
+  check_package $pkg $id || refuse $REPLY
+  stamp=$REPLY
+  [[ -r $DIR/floor/$token ]] && floor=$(<$DIR/floor/$token)
+  [[ $floor == <-> ]] || refuse "the record of the last package is damaged — install the helper again"
+  (( stamp >= floor )) || refuse "older than the package installed before (signed $(date -r $stamp -u '+%F'), the last one $(date -r $floor -u '+%F'))"
+
+  # The installer gets the account's name the way Homebrew's sudo hands it over: some vendors'
+  # scripts go by it. `env`, because zsh would take USERNAME=… for itself and leave root.
+  [[ -r $DIR/owner ]] && { read -r name; read -r home } < $DIR/owner
+  [[ $name =~ '^[A-Za-z0-9._-]{1,64}$' && $home == /* ]] || refuse "the helper does not know whose Mac this is — install it again"
+  note "$token: installing, team $id, signed $(date -r $stamp -u '+%F %T') UTC, $size bytes"
+  [[ -x $TIMEOUT ]] && limit=($TIMEOUT -k 30 $INSTALL_LIMIT)
+  /usr/bin/env -u LC_ALL USER=$name LOGNAME=$name USERNAME=$name HOME=$home \
+    $limit $INSTALLER -pkg $pkg -target / < /dev/null >> $LOG 2>&1
+  rc=$?
+  if (( rc )); then
+    print -r -- "failed: the installer ended with code $rc"
+    note "$token: the installer ended with code $rc"
+    exit 1
+  fi
+  print -r -- $stamp > $DIR/floor/$token.new && mv -f $DIR/floor/$token.new $DIR/floor/$token
+  note "$token: installed"
+  print -r -- "ok $token $id $stamp"
+}
+
+read_allowlist() {  # $1 — an allowlist; fills `pins` (cask → Team ID) or says what is wrong with it
+  local t id rest n=0
+  pins=()
+  while read -r t id rest || [[ -n $t ]]; do
+    (( n++ ))
+    [[ -z $t || $t == \#* ]] && continue
+    if [[ ! $t =~ $TOKEN_RE || ! $id =~ $TEAM_RE || ( -n $rest && $rest != \#* ) || -n ${pins[$t]:-} ]]; then
+      print -u2 "$1, line $n: expected «cask TEAMID», each cask once"
+      return 1
+    fi
+    pins[$t]=$id
+    t=
+  done < $1
+  (( $#pins )) || { print -u2 "$1 names no cask"; return 1 }
+}
+
+put() {  # $1 — a file, $2 — where it goes, $3 — its mode: written anew only when it differs
+  cmp -s $1 $2 && [[ $(stat -f '%u %Lp' $2) == "$WANT_UID $3" ]] && return 1
+  cp $1 $2.new && chmod $3 $2.new && { (( EUID )) || chown root:wheel $2.new } && mv -f $2.new $2 \
+    || { print -u2 "could not write $2"; exit 1 }
+}
+
+install() {
+  local uid=${SUDO_UID:-} name home list=${SELF:h:h}/share/helper-allowlist new t f floor found d
+  local -A pins
+  (( EUID )) && uid=$EUID
+  if [[ $uid != <1-> ]]; then
+    print -u2 "Run it from your own account, so the helper knows whom to answer: sudo $SELF install"
+    exit 1
+  fi
+  name=$(id -un $uid) && [[ $name =~ '^[A-Za-z0-9._-]{1,64}$' ]] || { print -u2 "no account with id $uid"; exit 1 }
+  home=$(/usr/bin/dscl . -read /Users/$name NFSHomeDirectory 2>/dev/null)
+  home=${home#NFSHomeDirectory: }
+  [[ $home == /* ]] || { print -u2 "no home folder for $name"; exit 1 }
+  [[ $SELF != $PROGRAM && -r $list ]] || { print -u2 "install runs from a checkout of the repository (no $list)"; exit 1 }
+
+  mkdir -p ${PROGRAM:h} ${PLIST:h} ${LOG:h} ${SOCK:h} || exit 1
+  # The helper's own folder is made, or made root's again, before anything is put into it.
+  [[ -L $DIR ]] && { print -u2 "$DIR is a link — remove it"; exit 1 }
+  mkdir -p $DIR/floor $DIR/work || exit 1
+  (( EUID )) || chown root:wheel $DIR $DIR/floor $DIR/work
+  chmod 755 $DIR $DIR/floor && chmod 700 $DIR/work || exit 1
+  [[ -d $DIR/lock ]] && rm -rf $DIR/lock
+  zmodload zsh/system && busy || { print -u2 "The helper is installing a package right now — run this again in a few minutes."; exit 1 }
+  rm -rf $DIR/work/*(DN)
+
+  # The allowlist is read from the copy only root can touch, the one that then goes into place.
+  cp $list $DIR/work/allowlist && read_allowlist $DIR/work/allowlist || exit 1
+  put $SELF $PROGRAM 755 && print "helper: $PROGRAM"
+  put $DIR/work/allowlist $DIR/allowlist 644 && print "allowlist: $DIR/allowlist"
+  print -r -- $name$'\n'$home > $DIR/work/owner
+  put $DIR/work/owner $DIR/owner 644 && print "answers to: $name (the installer is told so)"
+  touch $LOG && chmod 644 $LOG
+
+  # The floor under each cask: the signature time of the installer Homebrew kept from the
+  # version on this Mac. A package signed before it will not be installed.
+  for t in ${(ko)pins}; do
+    floor=0
+    [[ -r $DIR/floor/$t ]] && floor=$(<$DIR/floor/$t)
+    [[ $floor == <-> ]] || floor=0
+    found=$floor
+    for d in $CASKROOMS; do
+      for f in $d/$t/*/*.pkg(N.); do
+        check_package $f $pins[$t] && (( REPLY > found )) && found=$REPLY
+      done
+    done
+    (( found > floor )) && print -r -- $found > $DIR/floor/$t
+    if (( found )); then
+      print "  $t — team $pins[$t], nothing signed before $(date -r $found -u '+%F') is installed"
+    else
+      print "  $t — team $pins[$t], no installer of it on this Mac yet: the first one sets the date"
+    fi
+  done
+  for f in $DIR/floor/*(N.); do (( ${+pins[${f:t}]} )) || rm -f $f; done   # no longer in the allowlist
+
+  new=$DIR/work/plist
+  rm -rf $DIR/work/*(DN)
+  cat > $new <<PLIST_END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$PROGRAM</string>
+		<string>serve</string>
+	</array>
+	<!-- One run of the helper per connection, the connection on its stdin and stdout. Only
+	     the account with this id may connect (mode 600 is 384 in decimal). -->
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>$SOCK</string>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+			<key>SockPathOwner</key>
+			<integer>$uid</integer>
+		</dict>
+	</dict>
+	<key>inetdCompatibility</key>
+	<dict>
+		<key>Wait</key>
+		<false/>
+	</dict>
+</dict>
+</plist>
+PLIST_END
+  if cmp -s $new $PLIST && $LAUNCHCTL print system/$LABEL >/dev/null 2>&1; then
+    rm -f $new   # nothing changed: the loaded daemon stays as it is
+  else
+    chmod 644 $new && { (( EUID )) || chown root:wheel $new } && mv -f $new $PLIST || exit 1
+    # launchd lets go of the old one a moment after it says so; loading over it fails.
+    $LAUNCHCTL bootout system/$LABEL 2>/dev/null
+    for t in 1 2 3 4 5 6 7 8 9 10; do $LAUNCHCTL print system/$LABEL >/dev/null 2>&1 || break; sleep 0.5; done
+    $LAUNCHCTL bootstrap system $PLIST 2>/dev/null || { sleep 2; $LAUNCHCTL bootstrap system $PLIST } \
+      || { print -u2 "launchd did not take $PLIST"; exit 1 }
+    print "LaunchDaemon: $PLIST, loaded"
+  fi
+  print "socket: $SOCK · log: $LOG"
+  print "From now on mac-update hands the casks above to the helper. \`mac-update status\` shows it."
+}
+
+uninstall() {
+  $LAUNCHCTL bootout system/$LABEL 2>/dev/null
+  rm -f $PLIST $PROGRAM $SOCK
+  rm -rf $DIR
+  print "The helper is stopped; $PLIST, $PROGRAM and $DIR are removed."
+  print "Left in place: the log ($LOG)."
+}
+
+# Set here and not in `serve`: a trap set inside a function ends with the function, after its
+# own variables are gone.
+HELD=
+trap '[[ -n $HELD ]] && rm -f $HELD' EXIT
+trap 'exit 130' INT TERM HUP
+case ${1:-} in
+  serve|install|uninstall) $1 ;;
+  *) print -u2 "usage: sudo mac-update-helper install | uninstall"; exit 2 ;;
+esac

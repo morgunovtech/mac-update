@@ -1,8 +1,8 @@
 # mac-update
 
-A Mac that updates itself once a day with nobody at the keyboard: Homebrew formulae and casks, command-line tools, macOS updates that need no restart. It never calls `sudo` unattended, never opens a dialog, and tells a [TofsDevOps](https://github.com/morgunovtech/Tofs_DevOps_bot) heartbeat how the day went.
+A Mac that updates itself once a day with nobody at the keyboard: Homebrew formulae and casks, command-line tools, macOS updates that need no restart. It never calls `sudo` unattended, never opens a dialog, and tells a [TofsDevOps](https://github.com/morgunovtech/Tofs_DevOps_bot) heartbeat how the day went. Apps that come as an installer (`.pkg`) need root: an optional [root helper](#the-root-helper), which the owner installs once, runs the vendor's signed installer for the casks on its allowlist; without it they wait for a terminal.
 
-One zsh script and a LaunchAgent. Needs macOS on Apple Silicon or Intel, [Homebrew](https://brew.sh), [topgrade](https://github.com/topgrade-rs/topgrade) and `jq` (ships with macOS).
+One zsh script and a LaunchAgent; the helper is a second script and a LaunchDaemon. Needs macOS on Apple Silicon or Intel, [Homebrew](https://brew.sh), [topgrade](https://github.com/topgrade-rs/topgrade) and `jq` (ships with macOS).
 
 ## Install
 
@@ -18,9 +18,10 @@ gh repo clone morgunovtech/mac-update ~/mac-update
 
 | Command | What it does |
 |---|---|
-| `mac-update status` | the last run and what is waiting |
+| `mac-update status` | the last run and what is waiting; whether the root helper is installed and what it did last |
 | `mac-update` | the same run from a terminal, plus what needs Touch ID: casks with an installer — an app that updates itself and has fallen behind included — apps another account owns, the App Store (`mas`) |
 | `mac-update install` / `uninstall` | set the schedule up / take it down |
+| `sudo ~/mac-update/bin/mac-update-helper install` / `uninstall` | set the [root helper](#the-root-helper) up / take it down — the owner's own step, in his terminal |
 | `mac-update drill` | sends the bot a report of a failed run, to see what it shows; `mac-update resend` puts the real one back |
 
 ## What a run does
@@ -32,15 +33,58 @@ launchd calls `mac-update --scheduled` every hour at :07 and on wake. The script
 | Homebrew formulae and whatever else `~/.config/topgrade.toml` lists | `topgrade` | yes |
 | Homebrew casks | `brew upgrade --cask`, skipping an app that is open (next day) | yes |
 | Homebrew casks of apps that update themselves | the app; Homebrew steps in when the version on disk is behind the cask and the app is closed. It is left to its own updater, and listed in `mac-update status`, while it is open — in any run — and, unattended, where replacing it needs Touch ID | yes |
-| Homebrew casks with an installer (`.pkg`) whose app updates itself (Garmin Express, Tailscale, Zoom) | the app, for the first 5 days it is behind; then `mac-update` in a terminal, which upgrades it at once unless the app is open (asked of the app found by bundle id and of any `.app` the cask's `uninstall` deletes; a cask that names no app cannot be asked and is upgraded). Homebrew does not see these by itself: the run asks for its greedy list (`brew outdated --cask --greedy-auto-updates`) and, since that goes by the version recorded at install, reads the version on disk of the app whose bundle id the cask names as the one to quit — at the cask's version or past it, the cask is not behind. Where that cannot be read, Homebrew's record stands | no: listed in `mac-update status` from the first day, reported as waiting — without the «alive» mark — after 5 days behind; the days are counted anew once the version on disk has changed, and a failed upgrade from a terminal does not reset them |
+| Homebrew casks with an installer (`.pkg`) whose app updates itself (Garmin Express, Tailscale, Zoom) | **With the root helper**, for a cask on its allowlist: the helper, in the first scheduled run that finds the app behind and closed — as for any other app that updates itself. An open app is left to its own updater. **Without it:** the app, for the first 5 days it is behind; then `mac-update` in a terminal, which upgrades it at once unless the app is open. Open is asked of the app found by bundle id and of any `.app` the cask's `uninstall` deletes straight from an Applications folder (a helper app elsewhere, which launchd keeps running, is not the app the owner has open); a cask that names no app cannot be asked and, from a terminal, is upgraded. Homebrew does not see these by itself: the run asks for its greedy list (`brew outdated --cask --greedy-auto-updates`) and, since that goes by the version recorded at install, reads the version on disk of the app whose bundle id the cask names as the one to quit — at the cask's version or past it, the cask is not behind. Where that cannot be read, Homebrew's record stands | with the helper: yes, once the app is closed — after 5 days behind and still open it is reported, with the name of the open app, and all it asks is to close it. Without: no — listed in `mac-update status` from the first day, reported as waiting — without the «alive» mark — after 5 days behind. The days are counted anew once the version on disk has changed, and a failed upgrade from a terminal does not reset them |
 | Apps installed by hand that Homebrew also has | taken under Homebrew as they stand (`brew install --cask --adopt`: the app on disk is not touched). The cask is looked up in Homebrew's list of every cask by the app's file name and bundle id, whatever the cask is called. Of several casks that name one app the first that Homebrew can adopt is taken — never a channel (`name@beta`), never an installer that merely removes the app — and when it fails no other is tried. An app named by an installed cask that is an installer is taken to be what that installer put there and is passed by (a line in the log, none in status). App Store and Setapp apps and casks with an installer are left alone, and so is an app that sits under another name or folder than the cask keeps it; a failed takeover (an older version of an app that does not update itself) is tried again in 7 days. What was found and not taken over is listed in `mac-update status` | yes |
-| Casks with a `.pkg` installer, and apps owned by another account (root, a user deleted long ago) | `mac-update` in a terminal — replacing them needs Touch ID | no: reported as waiting, brought up after 7 days |
+| Other casks with a `.pkg` installer | with the root helper, for a cask on its allowlist: the helper, once the app is closed (an open app waits and is named in `mac-update status`). Otherwise `mac-update` in a terminal — the installer needs Touch ID | with the helper: yes. Without: no — reported as waiting, brought up after 7 days |
+| Apps owned by another account (root, a user deleted long ago) | `mac-update` in a terminal — replacing them needs Touch ID | no: reported as waiting, brought up after 7 days |
 | Apps with their own updater | the app; silent updates are switched on in every app that carries Sparkle and has no choice made | yes, on the app's next restart |
 | App Store apps | the App Store; `mas` needs root, so it runs only from a terminal | yes |
 | macOS updates that need no restart | `softwareupdate --install` | yes |
 | macOS updates that restart the Mac | macOS itself, at night on power | yes, when the Mac sleeps on power; brought up after 14 days |
 
 A scheduled run sets `HOMEBREW_NO_SUDO`: Homebrew falls back to `sudo` when it cannot change an app, and unattended that is a password dialog.
+
+## The root helper
+
+Optional. A vendor's installer (`.pkg`) runs as root, and Homebrew refuses to run as root itself, so unattended such a cask can only wait. The helper is the one step done as root: a LaunchDaemon that runs the installer of a cask on its allowlist. There is no change to `sudoers` and no passwordless `sudo`.
+
+```bash
+sudo ~/mac-update/bin/mac-update-helper install
+```
+
+The owner runs it himself, in his terminal; no scheduled run and no agent ever does. It copies the script to `/Library/PrivilegedHelperTools/tech.morgunov.mac-update-helper` and the allowlist to `/var/db/tech.morgunov.mac-update-helper/allowlist` — both root's, nothing the helper runs or reads as policy is writable by the account — writes `/Library/LaunchDaemons/tech.morgunov.mac-update-helper.plist` and loads it. It prints every cask it will serve with its Team ID and the date nothing older than which is installed. Safe to run twice: an unchanged daemon is not reloaded. Run it again after a pull that changed the helper or the allowlist — `mac-update status` says when the installed one is not the one in the checkout. To take it all down (the log stays):
+
+```bash
+sudo ~/mac-update/bin/mac-update-helper uninstall
+```
+
+**What it does.** launchd listens on `/var/run/tech.morgunov.mac-update-helper.sock`, which belongs to the account that installed the helper (mode 600), and starts the helper as root for each connection. A request is one line — `v1 <cask> <bytes>` — followed by the package itself; the answer is one line. There is no path, command or option to give: the bytes land in a folder only root can read, and that copy is what is checked and then installed, so nothing can be swapped in between. It installs a package only when all of this holds:
+
+- the cask is in the allowlist;
+- Gatekeeper accepts the copy as a notarized Developer ID installer (`spctl --assess --type install`), and Gatekeeper is not switched off;
+- its signature is valid (`pkgutil --check-signature`), and both tools name the Team ID the allowlist pins for that cask;
+- its signature's timestamp is not earlier than that of the package installed before — at `install`, of the installer Homebrew keeps in its Caskroom — so an old installer of the same vendor is refused;
+- no other package is being installed.
+
+Anything else is refused, written to `/Library/Logs/tech.morgunov.mac-update-helper.log`, and counted as a failed step of the run. A version the helper did not install is not sent to it again the same day.
+
+**The allowlist** is `share/helper-allowlist`: a cask and the Team ID its installer must be signed with. The IDs were read from the vendors' installers, not from the installed apps:
+
+| Cask | Team ID | Vendor, as its certificate names it |
+|---|---|---|
+| `garmin-express` | `72ES32VZUA` | Garmin International |
+| `amneziavpn` | `X7UJ388FXK` | Privacy Technologies OU |
+| `engine-dj` | `XV2563R65Q` | inMusic LLC |
+| `tailscale-app` | `W5364U7YZB` | Tailscale Inc. |
+| `zoom` | `BJ4HAAB9B3` | Zoom Communications, Inc. |
+
+To add a cask: read the ID from its installer (`pkgutil --check-signature <file>.pkg`, the bracket after «Developer ID Installer»), add the line, merge, pull, and run `sudo … install` again.
+
+**What the owner trusts by installing it.** Whatever runs under his account can make the helper install a notarized package of one of these vendors that is not older than the last one — any package of that vendor, not only the app's. It can do nothing else as root. He also trusts the checkout at the moment he runs `sudo … install` (that script becomes the helper), and Apple's `spctl`, `pkgutil` and `installer`, which read the package as root.
+
+**Which casks go to it.** Only in a scheduled run — from a terminal `brew upgrade` asks for Touch ID as before. The cask must be in the allowlist, and installing it must be no more than running one `.pkg`: no options to the installer, no script of the cask's own (closing an app by name afterwards, as Zoom's cask does, is done by `mac-update` under the account). It must be known which app is the cask's — from the cask, or from the package's receipt — and that app must be closed: an open app is never replaced. The installer is fetched by Homebrew (`brew fetch --cask`, which checks the download against the cask's checksum where the cask has one) and, when it sits in a disk image, taken out of it. It runs over the installed version, as the vendor's own updater would; the `uninstall` steps Homebrew runs before an upgrade are not run.
+
+**Homebrew's record.** Homebrew did not run the installer, so it would go on calling the cask outdated. Its record of a cask's version is the name of two folders in the Caskroom (`<cask>/<version>` and `<cask>/.metadata/<version>`) and a line in the receipt beside them; Homebrew renames them itself for an app that updated itself, except where the installer's file name carries the version. `mac-update` does the same under the account — no root, no second run of the installer — then asks `brew list --cask --versions` and, when that does not say the new version, puts the folders back. Where the record could not follow, the run that installed it counts that as a failed step, later runs try the record again and `mac-update status` lists the cask until it follows; the installer is not run again for that version. `brew reinstall --cask NAME` in a terminal sets the record right.
 
 ## Report to TofsDevOps
 
@@ -56,7 +100,7 @@ zsh -n bin/mac-update
 zsh tests/smoke.zsh
 ```
 
-The smoke test runs the script in a throwaway home against stand-ins for `brew`, `topgrade`, `softwareupdate` and `curl`; it needs macOS, so CI (Linux) runs only the syntax check and the secret scan.
+The smoke test runs the script in a throwaway home against stand-ins for `brew`, `topgrade`, `softwareupdate` and `curl`, and the root helper as the account that runs the test, under a throwaway root, with stand-ins for `spctl`, `pkgutil` and `installer`: nothing is updated or installed. It needs macOS, so CI (Linux) runs only the syntax check and the secret scan.
 
 ## What it creates outside the repo
 
@@ -67,10 +111,13 @@ The smoke test runs the script in a throwaway home against stand-ins for `brew`,
 | Logs and state | each Mac, `~/Library/Logs/mac-update/`, `~/.local/state/mac-update/` | delete both folders |
 | The starter `~/.config/topgrade.toml`, when there was none | each Mac | delete the file |
 | The heartbeat job and its address (a secret), when the report is on | the TofsDevOps bot; `~/.config/mac-update/tofs-heartbeat-url` | delete the job in the bot and the file |
-| Homebrew's record of the apps it took over | each Mac, `/opt/homebrew/Caskroom/` | `brew uninstall --cask NAME` removes the app too; nothing to do if the apps stay |
+| The root helper, when the owner installed it: the script, the LaunchDaemon `tech.morgunov.mac-update-helper`, its folder (allowlist, the account it answers to, the date of the last package per cask, a work folder), its socket | each Mac, `/Library/PrivilegedHelperTools/tech.morgunov.mac-update-helper`, `/Library/LaunchDaemons/tech.morgunov.mac-update-helper.plist`, `/var/db/tech.morgunov.mac-update-helper/`, `/var/run/tech.morgunov.mac-update-helper.sock` | `sudo ~/mac-update/bin/mac-update-helper uninstall` |
+| The helper's log | each Mac, `/Library/Logs/tech.morgunov.mac-update-helper.log` | `sudo rm` the file |
+| What the helper installed, per cask (in the state folder above) | each Mac, `~/.local/state/mac-update/helper/` | goes with the state folder |
+| Homebrew's record of the apps it took over, and of the versions the helper installed | each Mac, `/opt/homebrew/Caskroom/` | `brew uninstall --cask NAME` removes the app too; nothing to do if the apps stay |
 
 ## Removing the project
 
-1. `mac-update uninstall` on every Mac, then delete the folders and the job from the table above.
+1. `mac-update uninstall` on every Mac — and `sudo ~/mac-update/bin/mac-update-helper uninstall` where the helper is installed — then delete the folders and the job from the table above.
 2. Delete the repository on GitHub and `~/mac-update`.
 3. Remove the project from `~/PROJECTS.md` and `~/CLAUDE.md`, drop its entry from `land` in claude-kit, run `projects-map --update ~/PROJECTS.md`.
