@@ -14,7 +14,7 @@ No server. launchd runs the copy in `~/.local/bin/mac-update`, never the checkou
 
 ## Conventions
 
-- Nothing in a scheduled run may ask a question, open a dialog or call `sudo`. What needs the owner is reported as waiting (`need_touch`, `os_waiting`), not attempted.
+- Nothing in a scheduled run may ask a question, open a dialog or call `sudo`. What needs the owner is reported as waiting (`need_touch`, `lagging`, `os_waiting`), not attempted.
 - A step that cannot do its work adds to `failures`; something that only waits does not. A failed run reports without the «alive» mark.
 - The heartbeat address is a secret: never print it, never pass it in a command line (it goes to `curl` on stdin), never commit it.
 - `install` must stay safe to run twice: an unchanged plist is not reloaded.
