@@ -104,7 +104,7 @@ helper_status() {
   fi
   names=(${(ko)helper_pins})
   print "root helper: installed — runs the vendor's signed installer for: ${(j:, :)names:-no cask yet}"
-  (( $#helper_undated )) && print "root helper: not served yet (upgrade once from a terminal, then install the helper again): ${(j:, :)helper_undated}"
+  (( $#helper_undated )) && print "root helper: not served yet (upgrade or reinstall once from a terminal, then install the helper again): ${(j:, :)helper_undated}"
   if [[ -r $src/bin/mac-update-helper ]]; then
     cmp -s $src/bin/mac-update-helper $HELPER_BIN && cmp -s $src/share/helper-allowlist $HELPER_LIST \
       || print "root helper: not the one in the checkout — read what changed there, then: sudo $src/bin/mac-update-helper install"
@@ -428,7 +428,8 @@ helper_send() {  # $1 — a cask, $2 — its installer: 0 when the helper instal
   exec {fd}>&-
   REPLY=${answer:-the helper gave no answer}
   [[ $answer == "refused: busy"* ]] && asked=0   # it took nothing: the next try may send it again
-  # «same»: the helper ran this very package before and does not run it twice.
+  # «same»: not newer than the package the helper has on record, so it was not run (a package
+  # is run once). Nothing is taken from that answer: the app is looked at.
   [[ $answer == "ok $1 "* || $answer == "same $1 "* ]]
 }
 
@@ -452,10 +453,31 @@ brew_record() {  # $1 — a cask, $2 — the version the helper installed, $3 �
     [[ -d $room/$new ]] && mv $room/$new $room/$old
     return 1
   fi
-  # Homebrew now reports the new version; the rest is what it keeps beside that. The folder
-  # holds the installer of the version on disk, as after an upgrade by Homebrew: the new one is
-  # copied in first, and only then does the old one go. (A record set right in a later run has
-  # no installer at hand and keeps the old file; Homebrew does not read it again.)
+  # Homebrew now reports the new version; the rest is what it keeps beside that. First the
+  # receipt: the version, and how to uninstall this version — what Homebrew's own
+  # Tab#update_caskfile writes. The directives are taken only while the cask is at this
+  # version. A receipt that cannot be rewritten puts the folders back: the record is then
+  # behind as a whole and tried again, not half right for good.
+  r=$room/.metadata/INSTALL_RECEIPT.json
+  if [[ -e $r ]]; then
+    arts=$(brew info --cask --json=v2 $1 2>> $log | jq -c --arg t $1 --arg v $new \
+      '.casks[] | select(.token == $t and (.version | tostring) == $v) | [.artifacts[] | objects | select(has("uninstall") or has("zap"))]' 2>> $log)
+    [[ $arts == \[*\] ]] || arts=null
+    if [[ -w $r ]] && jq --arg v $new --argjson a $arts 'if (.source | type) == "object" then .source.version = $v else . end
+        | if $a != null and has("uninstall_artifacts") then .uninstall_artifacts = $a else . end' $r > $r.new 2>> $log \
+        && mv -f $r.new $r; then
+      :
+    else
+      rm -f $r.new
+      mv $room/.metadata/$new $room/.metadata/$old
+      mv $room/$new $room/$old
+      log "casks: $1 — Homebrew's receipt could not be rewritten, so its record is put back; \`brew reinstall --cask $1\` in a terminal sets it right"
+      return 1
+    fi
+  fi
+  # The folder holds the installer of the version on disk, as after an upgrade by Homebrew: the
+  # new one is copied in first, and only then does the old one go. (A record set right in a
+  # later run has no installer at hand and keeps the old file; Homebrew does not read it again.)
   if [[ -f $3 && -n $4 ]]; then
     if cp $3 $room/$new/.incoming 2>> $log; then
       for f in $room/$new/*.pkg(N.); do rm -f $f; done
@@ -464,19 +486,6 @@ brew_record() {  # $1 — a cask, $2 — the version the helper installed, $3 �
       rm -f $room/$new/.incoming
       log "casks: $1 — the new installer was not copied into the Caskroom, the old one stays there"
     fi
-  fi
-  # The receipt: the version, and how to uninstall this version — what Homebrew's own
-  # Tab#update_caskfile writes. The directives are taken only while the cask is at this version.
-  r=$room/.metadata/INSTALL_RECEIPT.json
-  arts=$(brew info --cask --json=v2 $1 2>> $log | jq -c --arg t $1 --arg v $new \
-    '.casks[] | select(.token == $t and (.version | tostring) == $v) | [.artifacts[] | objects | select(has("uninstall") or has("zap"))]' 2>> $log)
-  [[ $arts == \[*\] ]] || arts=null
-  if [[ -w $r ]] && jq --arg v $new --argjson a $arts 'if (.source | type) == "object" then .source.version = $v else . end
-      | if $a != null and has("uninstall_artifacts") then .uninstall_artifacts = $a else . end' $r > $r.new 2>> $log; then
-    mv -f $r.new $r
-  else
-    rm -f $r.new
-    log "casks: $1 — Homebrew's receipt was not rewritten; \`brew reinstall --cask $1\` in a terminal does it"
   fi
   return 0
 }
@@ -495,8 +504,12 @@ one_app() {  # names of apps («Name.app») → REPLY: the only one of them in t
 
 helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 — its app was opened
   # meanwhile, REPLY — the app; otherwise REPLY says why not
-  local file pkg mnt= rc=0 name n
+  local file pkg mnt= rc=0 name n now was cur same=0
   run timeout -k 30 $ADOPT_LIMIT brew fetch --cask $token || { REPLY="установщик не скачался"; return 1 }
+  # What was queued is what is installed: a cask that moved on while its installer was being
+  # fetched waits for the next run.
+  now=$(brew info --cask --json=v2 $token 2>> $log | jq -r --arg t $token '.casks[] | select(.token == $t) | .version | tostring' 2>> $log)
+  [[ $now == $version ]] || { REPLY="версия в Homebrew сменилась, пока шла загрузка, — в следующий запуск"; return 1 }
   file=$(brew --cache --cask $token 2>> $log)
   [[ -f $file ]] || { REPLY="Homebrew не сказал, где лежит установщик"; return 1 }
   case ${file:l} in
@@ -514,25 +527,36 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
     REPLY="в загрузке нет «$inst»" rc=1
   elif held_by ${(s:|:)names}; then
     rc=2   # opened while the installer was being fetched: it waits, as an open app does
-  elif ! helper_send $token $pkg; then
-    rc=1
   else
-    log "casks: the helper answered: $REPLY"
-    # What the cask closes after its installer (the installer's own script opens the app).
-    for name in ${(s:|:)after}; do
-      for n in 1 2 3; do pkill -f -- $name 2>/dev/null && break; sleep 1; done
-    done
-    if [[ $app != - && ! -d $app ]]; then
-      REPLY="установщик отработал, а приложения «${app:t}» после него нет" rc=1
-    elif [[ $app != - ]] && { app_current $app $version; (( $? == 1 )) }; then
-      REPLY="установщик отработал, а приложение осталось на $REPLY" rc=1
+    app_current $app $version; was=$REPLY
+    if ! helper_send $token $pkg; then
+      rc=1
     else
-      print -r -- $version > $STATE/helper/$token
-      if brew_record $token $version $pkg ${inst:t}; then
-        log "casks: Homebrew now records $token at $version"
+      [[ $REPLY == same\ * ]] && same=1
+      log "casks: the helper answered: $REPLY"
+      # What the cask closes after its installer (the installer's own script opens the app).
+      for name in ${(s:|:)after}; do
+        for n in 1 2 3; do pkill -f -- $name 2>/dev/null && break; sleep 1; done
+      done
+      # The helper's word is not taken for the result: the app is looked at.
+      cur=0
+      [[ -d $app ]] && { app_current $app $version; cur=$? }
+      if [[ ! -d $app ]]; then
+        REPLY="установщик отработал, а приложения «${app:t}» после него нет" rc=1
+      elif (( cur == 1 && same )); then
+        REPLY="помощник не запускает один пакет дважды, а приложение на $REPLY — обновите его в терминале" rc=1
+      elif (( cur == 1 )); then
+        REPLY="установщик отработал, а приложение осталось на $REPLY" rc=1
+      elif (( cur == 2 )) && [[ $REPLY == $was ]]; then
+        REPLY="версию приложения не сверить с $version, а после установщика она прежняя ($REPLY)" rc=1
       else
-        log "casks: $token is at $version on disk, Homebrew's record did not follow"
-        failures+=("$token обновлён, а Homebrew помнит прежнюю версию")
+        print -r -- $version > $STATE/helper/$token
+        if brew_record $token $version $pkg ${inst:t}; then
+          log "casks: Homebrew now records $token at $version"
+        else
+          log "casks: $token is at $version on disk, Homebrew's record did not follow"
+          failures+=("$token обновлён, а Homebrew помнит прежнюю версию")
+        fi
       fi
     fi
   fi
@@ -602,9 +626,21 @@ step_casks() {
       return 1
     fi
     (( $#known )) || known=(${(f)"$(receipt_apps ${(s:|:)pkgs})"})
-    (( $#known )) && return 0
-    log "casks: $token is not given to the helper — nothing says which app is its, so it cannot be asked whether it is open"
-    return 1
+    if (( ! $#known )); then
+      log "casks: $token is not given to the helper — nothing says which app is its, so it cannot be asked whether it is open"
+      return 1
+    fi
+    # The app to look at before and after the installer: the one found by its bundle id, else
+    # the only one of the known names that is in the Applications folders.
+    if [[ $app == - ]]; then
+      one_app $known; app=$REPLY
+      if [[ $app == - ]]; then
+        log "casks: $token is not given to the helper — its app is not in the Applications folders (or several are), so the installer's work could not be looked at"
+        return 1
+      fi
+      app_current $app $version; vs=$?
+    fi
+    return 0
   }
   (( scheduled )) && load_helper
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
@@ -646,16 +682,19 @@ step_casks() {
         fi
         on_disk=$REPLY app=$found[1]
       fi
-      # The helper installed this very version, and the version on disk cannot be compared:
-      # the cask is not behind, only Homebrew's record is. An app that plainly is behind (put
-      # back from a copy, say) is behind whatever the helper once installed.
-      if (( scheduled && vs != 1 )) && helper_did $token $version; then stale+=($token); continue; fi
       # Open is asked of every app the cask is known by: the one found, the cask's own `app`
       # and what its `uninstall` deletes from the Applications folders. A cask that names none
       # of them cannot be asked, and from a terminal it is then upgraded as if closed.
       known=(${found:t} ${(s:|:)apps} ${(s:|:)gone})
       needs_sudo=true
-      (( scheduled )) && helper_takes && needs_sudo=false helper_ok[$token]=1
+      if (( scheduled )) && helper_takes; then
+        # The helper installed this very version, its app is there, and the version on disk
+        # cannot be compared: the cask is not behind, only Homebrew's record is. An app that
+        # plainly is behind (put back from a copy, say) is behind whatever the helper once
+        # installed; one that is gone is not taken on the helper's word either.
+        if (( vs != 1 )) && helper_did $token $version; then stale+=($token); continue; fi
+        needs_sudo=false helper_ok[$token]=1
+      fi
       running=0
       held_by $known && running=1 holder[$token]=$REPLY
       # The days it has been behind, counted anew once the version on disk has changed: the
@@ -676,7 +715,6 @@ step_casks() {
         continue
       fi
       if (( scheduled )); then
-        [[ $app == - ]] && { one_app $known; app=$REPLY }   # the app to look at after the installer
         for_helper+=("$token"$'\t'"$version"$'\t'"$inst"$'\t'"$app"$'\t'"$after"$'\t'"|${(j:|:)known}"$'\t'true)
       else
         todo+=($token)
@@ -708,14 +746,13 @@ step_casks() {
         known=(${found:t} ${(s:|:)apps} ${(s:|:)gone})
         app=- vs=2
         (( $#found == 1 )) && { app=$found[1]; app_current $app $version; vs=$? }
-        (( vs != 1 )) && helper_did $token $version && { stale+=($token); continue }
         if helper_takes; then
+          (( vs != 1 )) && helper_did $token $version && { stale+=($token); continue }
           if held_by $known; then
             holder[$token]=$REPLY
             open_apps+=($token)
             log "casks: $token waits — $REPLY is open"
           else
-            [[ $app == - ]] && { one_app $known; app=$REPLY }
             for_helper+=("$token"$'\t'"$version"$'\t'"$inst"$'\t'"$app"$'\t'"$after"$'\t'"|${(j:|:)known}"$'\t'false)
           fi
           continue
@@ -740,7 +777,7 @@ step_casks() {
         | [$a[] | select(has("postflight_steps")) | .postflight_steps[]? | .steps[]?] as $steps
         | if ($p | length) == 1 and ($p[0] | length) == 1 and ($p[0][0] | type) == "string"
             and ($p[0][0] | test("^[^\t\n]+\\.pkg$")) and ($kinds - ["pkg", "uninstall", "zap", "postflight_steps"] | length) == 0
-            and all($steps[]; type == "object" and .type == "terminate_process" and .match == "full" and .sudo != true
+            and all($steps[]; type == "object" and .type == "terminate_process" and .match == "full" and .sudo != true and .must_succeed != true
               and (.name | type == "string" and test("^[^|#${}\t\n]+$")))
           then $p[0][0] else "-" end),
       "|" + ([.artifacts[] | select(type == "object" and has("app")) | .app[]

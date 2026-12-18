@@ -45,6 +45,7 @@ REQUEST_WAIT=20      # seconds for each byte of the request line
 RECEIVE_WAIT=60      # seconds without a byte before the package is given up
 RECEIVE_LIMIT=900    # seconds for the whole package
 INSTALL_LIMIT=1800   # seconds for the vendor's installer
+CHECK_LIMIT=600       # seconds for one of Apple's tools to look at a package: a stuck one must not hold the lock
 
 R= TOOLS= WANT_UID=0
 if (( EUID )); then
@@ -113,8 +114,8 @@ check_package() {  # $1 — a package file, $2 — the Team ID it must be signed
   local out line origin= notarized=0 id= cert= stamp= chain=0
   local -a lines
   # Asked of Gatekeeper itself first: while it is switched off its verdicts mean nothing.
-  out=$($SPCTL --status 2>&1) && [[ $out == 'assessments enabled' ]] || { REPLY="Gatekeeper is switched off on this Mac"; return 1 }
-  out=$($SPCTL --assess --type install -vv $1 2>&1) || { REPLY="Gatekeeper does not accept the package"; return 1 }
+  out=$($TIMEOUT -k 10 $CHECK_LIMIT $SPCTL --status 2>&1) && [[ $out == 'assessments enabled' ]] || { REPLY="Gatekeeper is switched off on this Mac"; return 1 }
+  out=$($TIMEOUT -k 10 $CHECK_LIMIT $SPCTL --assess --type install -vv $1 2>&1) || { REPLY="Gatekeeper does not accept the package"; return 1 }
   for line in "${(@f)out}"; do
     case $line in
       'source=Notarized Developer ID') notarized=1 ;;
@@ -127,7 +128,7 @@ check_package() {  # $1 — a package file, $2 — the Team ID it must be signed
   [[ $origin =~ '^origin=Developer ID Installer: .+ \(([A-Z0-9]{10})\)$' ]] || { REPLY="not signed with a Developer ID for installers"; return 1 }
   id=$match[1]
 
-  out=$($PKGUTIL --check-signature $1 2>&1) || { REPLY="the package's signature is not valid"; return 1 }
+  out=$($TIMEOUT -k 10 $CHECK_LIMIT $PKGUTIL --check-signature $1 2>&1) || { REPLY="the package's signature is not valid"; return 1 }
   # pkgutil's own lines come first; from «Certificate Chain:» on, the lines carry names out of
   # the certificates. The signer is the first certificate.
   lines=("${(@f)out}")
@@ -173,7 +174,7 @@ serve() {
   id=$REPLY
   (( size > 0 && size <= MAX_BYTES )) || refuse "no package of that size is taken"
   # A cask is served once there is a date to hold its packages to (`install` sets it).
-  [[ -r $DIR/floor/$token ]] || refuse "no date is kept for this cask yet — upgrade it once from a terminal, then install the helper again"
+  [[ -r $DIR/floor/$token ]] || refuse "no date is kept for this cask yet — upgrade or reinstall it once from a terminal, then install the helper again"
 
   own $DIR/work d && [[ $(stat -f %Lp $DIR/work) == 700 ]] || refuse "the helper's work folder is not root's own — install the helper again"
   # One package at a time. The lock is the kernel's: it goes with this process and with nothing
@@ -206,11 +207,13 @@ serve() {
   floor=$(<$DIR/floor/$token)
   [[ $floor == <1-> ]] || refuse "the record of the last package is damaged — install the helper again"
   (( stamp >= floor )) || refuse "older than the package installed before (signed $(date -r $stamp -u '+%F'), the last one $(date -r $floor -u '+%F'))"
-  # A package is run once. Asked for again — the answer to the first time was lost, say — it is
-  # not run a second time: whoever asks gets no say in how often a vendor's script runs as root.
+  # A package is run once. One signed at the very second on record — the package the helper ran
+  # before (the answer was lost, say), or the one Homebrew installed — is not run: whoever asks
+  # gets no say in how often a vendor's script runs as root. «same» promises nothing about the
+  # app; the one who asked looks at it.
   if (( stamp == floor )); then
     print -r -- "same $token $id $stamp"
-    note "$token: this very package was installed before — not run again"
+    note "$token: not newer than the package on record — a package is run once, this one is not run"
     exit 0
   fi
 
@@ -231,7 +234,8 @@ serve() {
     note "$token: the installer ended with code $rc"
     exit 1
   fi
-  if ! mv -f $NEXT $DIR/floor/$token; then
+  # Put in place by a rename; where that fails, written over the old date.
+  if ! mv -f $NEXT $DIR/floor/$token 2>/dev/null && ! { print -r -- $stamp > $DIR/floor/$token } 2>/dev/null; then
     print -r -- "failed: installed, but the date of the package was not kept — install the helper again"
     note "$token: installed, and the date of the package was not kept"
     exit 1
@@ -314,7 +318,7 @@ install() {
       print "  $t — team $pins[$t], only a package signed after $(date -r $found -u '+%F %T') UTC is installed"
     else
       rm -f $DIR/floor/$t
-      print "  $t — team $pins[$t], NOT served yet: Homebrew keeps no installer of it here, so there is no date to hold its packages to. Upgrade it once from a terminal (brew upgrade --cask $t), then run this again."
+      print "  $t — team $pins[$t], NOT served yet: Homebrew keeps no installer of it here, so there is no date to hold its packages to. Upgrade it once from a terminal (brew upgrade --cask $t; brew reinstall --cask $t when it is current), then run this again."
     fi
   done
   for f in $DIR/floor/*(N.); do (( ${+pins[${f:t}]} )) || rm -f $f; done   # no longer in the allowlist
@@ -380,9 +384,18 @@ PLIST_END
 }
 
 uninstall() {
+  local f t
+  local -a left
   $LAUNCHCTL bootout system/$LABEL 2>/dev/null
+  for t in 1 2 3 4 5 6 7 8 9 10; do $LAUNCHCTL print system/$LABEL >/dev/null 2>&1 || break; sleep 0.5; done
+  if $LAUNCHCTL print system/$LABEL >/dev/null 2>&1; then
+    print -u2 "The helper is still loaded (launchctl bootout system/$LABEL did not stop it) — nothing is removed."
+    exit 1
+  fi
   rm -f $PLIST $PROGRAM $SOCK
   rm -rf $DIR
+  for f in $PLIST $PROGRAM $SOCK $DIR; do [[ -e $f || -L $f ]] && left+=($f); done
+  (( $#left )) && { print -u2 "The helper is stopped, but these could not be removed: $left"; exit 1 }
   print "The helper is stopped; $PLIST, $PROGRAM and $DIR are removed."
   print "Left in place: the log ($LOG)."
 }

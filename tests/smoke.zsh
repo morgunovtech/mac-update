@@ -466,7 +466,9 @@ n=$(ran $h)
 holder=$!
 i=0; until [[ -e $h/locked ]] || (( ++i > 50 )); do sleep 0.1; done
 refused "a second package while one is being installed" "busy with another package" tailscale-app $p/newer.pkg
-check "helper install: not while a package is being installed" zsh -c "! HOME=$h STUB_LOG=$h/log MAC_UPDATE_TEST_ROOT=$r MAC_UPDATE_TEST_BIN=$stubs zsh $helper install >/dev/null 2>&1"
+: > $h/log/launchctl
+out=$(HOME=$h STUB_LOG=$h/log MAC_UPDATE_TEST_ROOT=$r MAC_UPDATE_TEST_BIN=$stubs zsh $helper install 2>&1); rc=$?
+check "helper install: not while a package is being installed — it says so and loads nothing" eval '(( rc )) && [[ $out == *"is installing a package right now"* ]] && ! grep -q "^bootstrap " $h/log/launchctl'
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 package $p/newer3.pkg W5364U7YZB notarized "2026-12-10 11:00:00 +0000"
 out=$(ask $h tailscale-app $p/newer3.pkg)
@@ -522,6 +524,7 @@ app $h "Tail"       io.tailscale.ipn.macsys 1.0 1
 app $h "Open Zoom"  us.zoom.xos             7.0 7
 app $h "Amnezia"    org.amnezia.app         5.0 5
 app $h "Open Garmin" com.garmin.renu.client 8.0 8
+app $h "Engine"     com.engine.dj           5.3 5
 cask() {  # token, the version Homebrew recorded: a Caskroom entry with the installer of that version in it
   mkdir -p $h/fix/Caskroom/$1/$2 $h/fix/Caskroom/$1/.metadata/$2/20261201000000.000/Casks
   print old > $h/fix/Caskroom/$1/$2/$1-$2.pkg
@@ -537,9 +540,10 @@ print "Amnezia.app" > $h/fix/receipts/org.amnezia.pkg
 print 'case $2 in
   *tailscale-app.pkg) print 2.0 > ${STUB_FIX:h}/Applications/Tail.app/Contents/CFBundleShortVersionString ;;
   *amneziavpn.pkg) print 5.1 > ${STUB_FIX:h}/Applications/Amnezia.app/Contents/CFBundleShortVersionString ;;
+  *engine-dj.pkg) print 5.4 > ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundleShortVersionString ;;
 esac' > $h/fix/on-install
-print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"}]}' > $h/fix/outdated.json
-print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"},{"name":"tailscale-app"},{"name":"zoom"},{"name":"garmin-express"}]}' > $h/fix/outdated-greedy.json
+print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"},{"name":"homeless"}]}' > $h/fix/outdated.json
+print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"},{"name":"homeless"},{"name":"tailscale-app"},{"name":"zoom"},{"name":"garmin-express"}]}' > $h/fix/outdated-greedy.json
 jq -n '{casks: [
   {token: "tailscale-app", auto_updates: true, version: "2.0", artifacts: [{uninstall: [{quit: "io.tailscale.ipn.macsys", pkgutil: "com.tailscale.ipn.macsys", delete: ["/usr/local/bin/tailscale", "/Library/Helpers/Open Elsewhere.app"]}]}, {pkg: ["Tailscale-2.0.pkg"]},
     {postflight_steps: [{steps: [{type: "terminate_process", name: "/Applications/Tail.app", match: "full", attempts: 3}]}]}]},
@@ -548,10 +552,13 @@ jq -n '{casks: [
   {token: "amneziavpn",    auto_updates: false, version: "5.1", artifacts: [{uninstall: [{pkgutil: ["org.amnezia.pkg", "org.amnezia.none"]}]}, {pkg: ["Amnezia Setup.pkg"]}]},
   {token: "engine-dj",     auto_updates: false, version: "5.4,abc", artifacts: [{uninstall: [{delete: "/Applications/Engine.app"}]}, {pkg: ["Engine Setup.pkg"]}]},
   {token: "stranger",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Stranger.app"}]}, {pkg: ["Stranger.pkg"]}]},
-  {token: "scripted",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Scripted.app"}]}, {pkg: ["Scripted.pkg", {choices: []}]}]}]}' > $h/fix/info.json
+  {token: "scripted",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Scripted.app"}]}, {pkg: ["Scripted.pkg", {choices: []}]}]},
+  {token: "homeless",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Homeless.app"}]}, {pkg: ["Homeless.pkg"]}]}]}' > $h/fix/info.json
 print "scripted ABCDE12345" >> $r/var/db/$label/allowlist   # in the allowlist, and still not the helper's to install
 print 1 > $r/var/db/$label/floor/scripted
 print "undated ABCDE12345" >> $r/var/db/$label/allowlist    # in the allowlist, and the helper keeps no date for it
+print "homeless ABCDE12345" >> $r/var/db/$label/allowlist   # in the allowlist, and its app is nowhere to be looked at
+print 1 > $r/var/db/$label/floor/homeless
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 lg=$h/Library/Logs/mac-update/$today.log
 check "wired: the cask whose app updates itself goes to the helper at once, and so does the plain one" grep -qx "installed by the root helper: tailscale-app amneziavpn" $s/last
@@ -564,13 +571,14 @@ check "wired: an app known only from the package's receipt is looked at after th
 check "wired: the app its installer opens is closed again, as its cask asks" grep -qx -- "-f -- /Applications/Tail.app" $h/log/pkill
 check "wired: an open app is not replaced — named, and left to its own updater" zsh -c "grep -qx 'behind, left to their own updater: zoom garmin-express' $s/last && grep -q 'casks: zoom waits — Open Zoom.app is open' $lg"
 check "wired: an app outside the Applications folders does not count as the cask's open app" zsh -c "! grep -q 'Open Elsewhere' $lg"
-check "wired: a cask outside the allowlist, or doing more than run a .pkg, waits for Touch ID" grep -qx "waiting for Touch ID (run mac-update in a terminal): stranger scripted" $s/last
+check "wired: a cask outside the allowlist, or doing more than run a .pkg, waits for Touch ID" grep -qx "waiting for Touch ID (run mac-update in a terminal): stranger scripted homeless" $s/last
+check "wired: a cask whose app is not in the Applications folders is not the helper's either" zsh -c "grep -q 'casks: homeless is not given to the helper — its app is not in the Applications folders' $lg && ! grep -q 'fetch --cask homeless' $h/log/brew"
 check "wired: what the helper refuses is a failed step that says why" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: refused: signed by team ABCDE12345, the allowlist pins XV2563R65Q' $s/last"
 check "wired: a refused cask keeps Homebrew's record as it was" test -d $h/fix/Caskroom/engine-dj/5.3
 check "wired: no step called sudo" test ! -e $h/log/sudo
 out=$(MAC_UPDATE_TEST_ROOT=$r run_in $h status)
-check "wired: status says the helper is installed, for which casks, and what it last did" eval '[[ $out == *"root helper: installed — runs the vendor'"'"'s signed installer for: amneziavpn, engine-dj, garmin-express, scripted, tailscale-app, zoom"* && $out == *"] amneziavpn: installed"* ]]'
-check "wired: status names the cask the helper does not serve yet" eval '[[ $out == *"root helper: not served yet (upgrade once from a terminal, then install the helper again): undated"* ]]'
+check "wired: status says the helper is installed, for which casks, and what it last did" eval '[[ $out == *"root helper: installed — runs the vendor'"'"'s signed installer for: amneziavpn, engine-dj, garmin-express, homeless, scripted, tailscale-app, zoom"* && $out == *"] amneziavpn: installed"* ]]'
+check "wired: status names the cask the helper does not serve yet" eval '[[ $out == *"root helper: not served yet (upgrade or reinstall once from a terminal, then install the helper again): undated"* ]]'
 # The same day again: the failed step is tried again, the refused installer is not sent again;
 # the casks the helper installed are no longer behind.
 print '{"casks":[{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"}]}' > $h/fix/outdated.json
@@ -620,7 +628,10 @@ command rm -rf "$h/Applications/Open Zoom.app"; app $h "Zoom" us.zoom.xos 7.0 7
 jq '(.casks[] | select(.token == "zoom") | .artifacts[0].uninstall[0].delete) = ["/Applications/Zoom.app"]' $h/fix/info.json > $h/fix/info.new && mv $h/fix/info.new $h/fix/info.json
 package $h/fix/downloads/zoom.pkg BJ4HAAB9B3 notarized "2026-12-12 09:00:00 +0000"
 print "$(date -v-5d +%F) 8.0/8" > $s/since/lag-garmin-express
-print 'case $2 in *zoom.pkg) print 7.1 > ${STUB_FIX:h}/Applications/Zoom.app/Contents/CFBundleShortVersionString ;; esac' > $h/fix/on-install
+print 'case $2 in
+  *zoom.pkg) print 7.1 > ${STUB_FIX:h}/Applications/Zoom.app/Contents/CFBundleShortVersionString ;;
+  *engine-dj.pkg) print 5.4 > ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundleShortVersionString ;;
+esac' > $h/fix/on-install
 command rm -f $s/helper/engine-dj.failed; package $h/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-10 09:00:00 +0000"
 print "$today 0 0" > $s/day
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
@@ -636,7 +647,7 @@ print '{"casks":[{"name":"tailscale-app"}]}' > $h/fix/outdated-greedy.json; prin
 n=$(grep -c 'tailscale-app.pkg' $h/log/installer)
 print "$today 0 0" > $s/day
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
-check "wired: an app put back to an older version is not taken for a stale record, and the same package is not run twice" zsh -c "(( $rc != 0 )) && [[ \$(grep -c 'tailscale-app.pkg' $h/log/installer) == $n ]] && grep -q '^result: FAILED — помощник, tailscale-app: установщик отработал, а приложение осталось на 1.0/1' $s/last && grep -q 'tailscale-app: this very package was installed before' $r/Library/Logs/$label.log"
+check "wired: an app put back to an older version is not taken for a stale record, and the same package is not run twice" zsh -c "(( $rc != 0 )) && [[ \$(grep -c 'tailscale-app.pkg' $h/log/installer) == $n ]] && grep -q '^result: FAILED — помощник, tailscale-app: помощник не запускает один пакет дважды, а приложение на 1.0/1' $s/last && grep -q 'tailscale-app: not newer than the package on record' $r/Library/Logs/$label.log"
 # An installer that ran and left the app where it was is a failure, not an upgrade.
 t=$work/wired-stuck; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 command rm -rf $t/fix/Caskroom/zoom; ( h=$t; cask zoom 7.0 )
