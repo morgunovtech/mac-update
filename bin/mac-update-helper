@@ -43,6 +43,7 @@ LABEL=tech.morgunov.mac-update-helper
 MAX_BYTES=$(( 4 * 1024 * 1024 * 1024 ))   # no installer comes near; a request for more is refused
 REQUEST_WAIT=20      # seconds for each byte of the request line
 RECEIVE_WAIT=60      # seconds without a byte before the package is given up
+GO_WAIT=120          # seconds for the other side's last word once the package is verified
 RECEIVE_LIMIT=900    # seconds for the whole package
 INSTALL_LIMIT=1800   # seconds for the vendor's installer
 CHECK_LIMIT=600       # seconds for one of Apple's tools to look at a package: a stuck one must not hold the lock
@@ -148,8 +149,11 @@ check_package() {  # $1 — a package file, $2 — the Team ID it must be signed
 }
 
 serve() {
-  local header= c token= size id floor=0 stamp left n=0 rc pkg= name= home=
+  local go= header= c token= size id floor=0 stamp left n=0 rc pkg= name= home=
   # launchd hands the connection over as stdin, stdout and stderr; only answers go back.
+  # The log is opened by name, as root: only in a folder nobody else can put a link into, and
+  # never through a link.
+  own ${LOG:h} d && { [[ ! -e $LOG && ! -L $LOG ]] || own $LOG f } || LOG=/dev/null
   { : >> $LOG } 2>/dev/null && exec 2>> $LOG || exec 2> /dev/null
   trap '' PIPE   # the other side may be gone by the time there is an answer
   refuse() { print -r -- "refused: $*"; note "refused${token:+ $token}: $*"; exit 1 }
@@ -208,7 +212,7 @@ serve() {
   [[ $floor == <1-> ]] || refuse "the record of the last package is damaged — install the helper again"
   (( stamp >= floor )) || refuse "older than the package installed before (signed $(date -r $stamp -u '+%F'), the last one $(date -r $floor -u '+%F'))"
   # A package is run once. One signed at the very second on record — the package the helper ran
-  # before (the answer was lost, say), or the one Homebrew installed — is not run: whoever asks
+  # before, whatever came of its installer, or the one Homebrew installed — is not run: whoever asks
   # gets no say in how often a vendor's script runs as root. «same» promises nothing about the
   # app; the one who asked looks at it.
   if (( stamp == floor )); then
@@ -221,26 +225,29 @@ serve() {
   # scripts go by it. `env`, because zsh would take USERNAME=… for itself and leave root.
   [[ -r $DIR/owner ]] && { read -r name; read -r home } < $DIR/owner
   [[ $name =~ '^[A-Za-z0-9._-]{1,64}$' && $home == /* ]] || refuse "the helper does not know whose Mac this is — install it again"
-  # The date this package sets is written down before the installer runs and put in place after
-  # it: a package whose date cannot be kept is not installed.
-  NEXT=$DIR/floor/$token.new
-  { print -r -- $stamp > $NEXT } 2>/dev/null || refuse "the date of this package cannot be written down — nothing is installed"
+  # Verified. The other side is told so and has the last word: it looks once more whether the
+  # app has been opened while the package was on its way. Nothing but «go» starts the installer.
+  print -r -- "ready $token"
+  while (( $#go <= 8 )); do
+    sysread -t $GO_WAIT -s 1 c || break
+    [[ $c == $'\n' ]] && break
+    go+=$c
+  done
+  [[ $go == stop ]] && refuse "called off by the one who asked — nothing is installed"
+  [[ $go == go ]] || refuse "no go-ahead for the installer — nothing is installed"
+  # A package is run once, whatever comes of its installer: its date goes on record before the
+  # installer starts, and a package whose date cannot be kept is not installed.
+  { print -r -- $stamp > $DIR/floor/$token.new && mv -f $DIR/floor/$token.new $DIR/floor/$token } 2>/dev/null \
+    || { rm -f $DIR/floor/$token.new; refuse "the date of this package cannot be written down — nothing is installed" }
   note "$token: installing, team $id, signed $(date -r $stamp -u '+%F %T') UTC, $size bytes"
   /usr/bin/env -u LC_ALL USER=$name LOGNAME=$name USERNAME=$name HOME=$home \
     $TIMEOUT -k 30 $INSTALL_LIMIT $INSTALLER -pkg $pkg -target / < /dev/null >> $LOG 2>&1
   rc=$?
   if (( rc )); then
     print -r -- "failed: the installer ended with code $rc"
-    note "$token: the installer ended with code $rc"
+    note "$token: the installer ended with code $rc — this package is not run again"
     exit 1
   fi
-  # Put in place by a rename; where that fails, written over the old date.
-  if ! mv -f $NEXT $DIR/floor/$token 2>/dev/null && ! { print -r -- $stamp > $DIR/floor/$token } 2>/dev/null; then
-    print -r -- "failed: installed, but the date of the package was not kept — install the helper again"
-    note "$token: installed, and the date of the package was not kept"
-    exit 1
-  fi
-  NEXT=
   note "$token: installed"
   print -r -- "ok $token $id $stamp"
 }
@@ -283,6 +290,8 @@ install() {
   [[ -x $TIMEOUT ]] || { print -u2 "no $TIMEOUT on this Mac: the helper will not run an installer with no time limit"; exit 1 }
 
   mkdir -p ${PROGRAM:h} ${PLIST:h} ${LOG:h} ${SOCK:h} || exit 1
+  # The log is written as root, by name: not where somebody else could put a link in its place.
+  own ${LOG:h} d && [[ ! -L $LOG ]] || { print -u2 "${LOG:h} is open to others, or $LOG is a link: root would write through it. Not installed."; exit 1 }
   # The helper's own folder is made, or made root's again, before anything is put into it.
   [[ -L $DIR ]] && { print -u2 "$DIR is a link — remove it"; exit 1 }
   mkdir -p $DIR/floor $DIR/work || exit 1
@@ -402,8 +411,8 @@ uninstall() {
 
 # Set here and not in `serve`: a trap set inside a function ends with the function, after its
 # own variables are gone.
-HELD= NEXT=
-trap '[[ -n $HELD ]] && rm -f $HELD; [[ -n $NEXT ]] && rm -f $NEXT' EXIT
+HELD=
+trap '[[ -n $HELD ]] && rm -f $HELD' EXIT
 trap 'exit 130' INT TERM HUP
 case ${1:-} in
   serve|install|uninstall) $1 ;;

@@ -402,8 +402,9 @@ receipt_apps() {  # package ids → the apps their receipts put straight into /A
   local id loc p
   for id; do
     loc=$(pkgutil --pkg-info $id 2>/dev/null | sed -n 's/^location: *//p')
+    loc=${${loc#/}%/}   # «/», «Applications» and none at all are all seen
     pkgutil --only-dirs --files $id 2>/dev/null | while IFS= read -r p; do
-      p=/${loc:+${loc#/}/}$p
+      p=/${loc:+$loc/}$p
       [[ ${p:h} == /Applications && $p == *.app ]] && print -r -- ${p:t}
     done
   done
@@ -413,9 +414,11 @@ helper_did() {  # $1 — a cask, $2 — a version: did the root helper install e
   [[ -r $STATE/helper/$1 && $(<$STATE/helper/$1) == $2 ]]
 }
 
-helper_send() {  # $1 — a cask, $2 — its installer: 0 when the helper installed it. REPLY — its answer
+helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app|B.app»): 0 when the helper installed
+  # it, REPLY — its answer; 2 — an app was opened meanwhile and the helper was called off, REPLY — the app
   # The request is one line and then the package itself, byte for byte: the helper is given no
-  # path to open. It answers with one line when it is done.
+  # path to open. When it has verified the package it says «ready» and waits for «go»; then it
+  # answers with one line when it is done.
   local fd size answer=
   zmodload zsh/net/socket 2>> $log || { REPLY="this zsh has no sockets"; return 1 }
   size=$(stat -f %z $2 2>> $log) || { REPLY="the installer cannot be read"; return 1 }
@@ -425,6 +428,19 @@ helper_send() {  # $1 — a cask, $2 — its installer: 0 when the helper instal
   # In a subshell: when the helper refuses and hangs up, the broken pipe ends the subshell.
   ( print -r -- "v1 $1 $size"; timeout -k 10 $HELPER_WAIT cat $2 ) >&$fd 2>/dev/null
   IFS= read -r -t $HELPER_WAIT -u $fd answer
+  if [[ $answer == "ready $1" ]]; then
+    # The installer is next. The app is asked a last time: it may have been opened while the
+    # package was on its way and being checked.
+    if held_by ${(s:|:)3}; then
+      ( print -r -- stop >&$fd ) 2>/dev/null
+      exec {fd}>&-
+      asked=0   # nothing was run
+      return 2
+    fi
+    ( print -r -- go >&$fd ) 2>/dev/null
+    answer=
+    IFS= read -r -t $HELPER_WAIT -u $fd answer
+  fi
   exec {fd}>&-
   REPLY=${answer:-the helper gave no answer}
   [[ $answer == "refused: busy"* ]] && asked=0   # it took nothing: the next try may send it again
@@ -515,7 +531,7 @@ helper_recorded() {  # the cask in hand is at its version on disk: the note of i
 helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 — its app was opened
   # meanwhile, REPLY — the app; 3 — the app was at that version already, nothing was sent;
   # otherwise REPLY says why not
-  local file pkg mnt= rc=0 name n now was cur same=0 arts
+  local file pkg mnt= rc=0 name n now was cur same=0 arts sent why
   run timeout -k 30 $ADOPT_LIMIT brew fetch --cask $token || { REPLY="установщик не скачался"; return 1 }
   # What was queued is what is installed: a cask that moved on while its installer was being
   # fetched waits for the next run.
@@ -549,8 +565,17 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
       log "casks: $token is already at $version on disk ($was) — nothing is sent to the helper"
       helper_recorded
       rc=3
-    elif ! helper_send $token $pkg; then
-      rc=1
+    elif { helper_send $token $pkg $names; sent=$?; (( sent == 2 )) }; then
+      rc=2   # opened while the package was on its way: the helper was called off
+    elif (( sent )); then
+      rc=1 why=$REPLY
+      # No «ok» — and the installer may have run all the same (its answer lost on the way, a
+      # failure after the app was already replaced): the app says, and Homebrew's record follows it.
+      if (( asked )) && [[ -d $app ]] && { app_current $app $version; (( $? == 0 )) }; then
+        log "casks: $token — the helper answered «$why», and the app is at $version: Homebrew's record is set right"
+        helper_recorded
+      fi
+      REPLY=$why
     else
       [[ $REPLY == same\ * ]] && same=1
       log "casks: the helper answered: $REPLY"
@@ -607,7 +632,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
   elif (( rc == 2 )); then
     # Not a failure and nothing was sent: the cask waits like any whose app is open.
     holder[$token]=$REPLY
-    log "casks: $token waits — $REPLY was opened before its installer could run"
+    log "casks: $token waits — $REPLY was opened before its installer ran"
     if [[ $auto == true ]]; then self_left+=($token); else open_apps+=($token); fi
   else
     (( asked )) && print -r -- "$today $version $REPLY" > $f
@@ -693,7 +718,7 @@ step_casks() {
         if (( vs == 0 )); then
           log "casks: $token is current on disk, whatever Homebrew recorded"
           # After the helper's install Homebrew's record gets one more push, here too.
-          (( scheduled )) && helper_did $token $version && stale+=($token)
+          helper_did $token $version && stale+=($token)   # from a terminal too: the record needs no root
           continue
         fi
         on_disk=$REPLY app=$found[1]

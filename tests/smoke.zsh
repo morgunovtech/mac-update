@@ -59,7 +59,8 @@ case "$*" in
 esac'
 # An app named in $STUB_FIX/opens-late is opened once Homebrew has fetched an installer.
 stub pgrep 'print -r -- "$*" >> $STUB_LOG/pgrep; [[ "$*" == *"/Open "* ]] && exit 0
-[[ -r $STUB_FIX/opens-late && -e $STUB_LOG/fetched && "$*" == *"/$(<$STUB_FIX/opens-late)"* ]]'
+[[ -r $STUB_FIX/opens-late && -e $STUB_LOG/fetched && "$*" == *"/$(<$STUB_FIX/opens-late)"* ]] \
+  || [[ -r $STUB_FIX/opens-on-check && -n $MAC_UPDATE_TEST_ROOT && -e $MAC_UPDATE_TEST_ROOT/assessed && "$*" == *"/$(<$STUB_FIX/opens-on-check)"* ]]'
 # The system domain (the helper's daemon) is remembered: loaded after bootstrap, gone after bootout.
 stub launchctl 'print -r -- "$*" >> $STUB_LOG/launchctl
 case "$1 $2" in
@@ -91,7 +92,7 @@ case $1 in
     print "   Certificate Chain:"
     print "    1. Developer ID Installer: $(sed -n "s/^name=//p" $f) ($(sed -n "s/^chain=//p" $f))"
     print "       Expires: 2028-12-12 15:02:21 +0000" ;;
-  --pkg-info) [[ -r $STUB_FIX/receipts/$2 ]] || exit 1; print "package-id: $2"; print "volume: /"; print "location: Applications" ;;
+  --pkg-info) [[ -r $STUB_FIX/receipts/$2 ]] || exit 1; print "package-id: $2"; print "volume: /"; print "location: $(cat $STUB_FIX/receipts/$2.location 2>/dev/null || print Applications)" ;;
   --only-dirs) cat $STUB_FIX/receipts/$3 2>/dev/null ;;
 esac'
 stub spctl 'if [[ $1 == --status ]]; then
@@ -99,6 +100,7 @@ stub spctl 'if [[ $1 == --status ]]; then
   print "assessments enabled"; exit 0
 fi
 f=${@[-1]}
+[[ -n $MAC_UPDATE_TEST_ROOT ]] && : > $MAC_UPDATE_TEST_ROOT/assessed   # a package has been looked at
 case $(sed -n "s/^state=//p" $f) in
   notarized)
     print -u2 "$f: accepted"; print -u2 "source=Notarized Developer ID"
@@ -371,7 +373,11 @@ as_root() {  # home, then the helper's arguments: the helper under that home's s
   HOME=$h STUB_LOG=$h/log STUB_FIX=$h/fix MAC_UPDATE_TEST_ROOT=${ROOT:-$h/root} MAC_UPDATE_TEST_BIN=$stubs zsh $helper "$@"
 }
 ask() {  # home, cask, package, the size to claim (its own by default) → the helper's answer
-  { print -r -- "v1 $2 ${4:-$(stat -f %z $3)}"; cat $3 } | as_root $1 serve
+  # The whole talk at once: the request, the package, and the last word («go», or $ASK_SAYS)
+  # the helper waits for once it is ready. Its answer is its last line.
+  local out
+  out=$({ print -r -- "v1 $2 ${4:-$(stat -f %z $3)}"; cat $3; print -r -- ${ASK_SAYS-go} } | as_root $1 serve)
+  print -r -- ${out##*$'\n'}
 }
 package() {  # file, team, state, when it was signed; then the team in the certificate chain and the signer's name
   mkdir -p ${1:h}
@@ -456,11 +462,17 @@ print keep > $h/target; ln -s $h/target $d/work/tailscale-app.pkg
 package $p/newer.pkg W5364U7YZB notarized "2026-12-10 09:00:00 +0000"
 out=$(ask $h tailscale-app $p/newer.pkg)
 check "helper: a link planted where its copy goes is not followed" eval '[[ $out == "ok "* && $(<$h/target) == keep ]]'
-# More bytes than the size says: only that many are taken, and that is what gets checked.
+# More bytes than the size says: only that many are taken, and that is what gets checked — the
+# rest is no «go», so nothing is installed.
+n=$(ran $h)
 package $p/newer2.pkg W5364U7YZB notarized "2026-12-10 10:00:00 +0000"
 { cat $p/newer2.pkg; print "state=unsigned" } > $p/padded.pkg
 out=$(ask $h tailscale-app $p/padded.pkg $(stat -f %z $p/newer2.pkg))
-check "helper: bytes past the stated size are not part of the package" eval '[[ $out == "ok "* ]] && cmp -s $p/newer2.pkg $h/log/installed.pkg'
+check "helper: bytes past the stated size are not part of the package, and no go-ahead either" eval '[[ $out == "refused: no go-ahead for the installer"* && $(ran $h) == $n ]]'
+out=$(ASK_SAYS=stop ask $h tailscale-app $p/newer2.pkg)
+check "helper: called off after the check, it installs nothing and keeps the date as it was" eval '[[ $out == "refused: called off"* && $(ran $h) == $n && $(<$d/floor/tailscale-app) == $(date -j -u -f "%F %T %z" "2026-12-10 09:00:00 +0000" +%s) ]]'
+out=$(ask $h tailscale-app $p/newer2.pkg)
+check "helper: with the go-ahead the same package is installed" eval '[[ $out == "ok "* ]] && cmp -s $p/newer2.pkg $h/log/installed.pkg'
 n=$(ran $h)
 ( zmodload zsh/system; zsystem flock $d/lock && { : > $h/locked; sleep 20 } ) &
 holder=$!
@@ -484,7 +496,10 @@ refused "a package whose date it cannot write down" "cannot be written down" tai
 chmod 755 $d/floor
 package $p/zoom.pkg BJ4HAAB9B3 notarized "2026-12-11 09:00:00 +0000"
 out=$(STUB_INSTALLER_FAIL=1 ask $h zoom $p/zoom.pkg)
-check "helper: an installer that fails is a failure, and the date before it stays" eval '[[ $out == "failed: the installer ended with code 1" && $(<$d/floor/zoom) == $(date -j -u -f "%F %T %z" "2026-10-30 11:57:41 +0000" +%s) && ! -e $d/floor/zoom.new ]]'
+n=$(ran $h)
+check "helper: an installer that fails is a failure" eval '[[ $out == "failed: the installer ended with code 1" && ! -e $d/floor/zoom.new ]]'
+out=$(ask $h zoom $p/zoom.pkg)
+check "helper: a package whose installer failed is not run a second time either" eval '[[ $out == "same zoom BJ4HAAB9B3 "<-> && $(ran $h) == $n ]]'
 check "helper: its log says what it did and what it refused" zsh -c "grep -q '] tailscale-app: installed$' $r/Library/Logs/$label.log && grep -q '] refused tailscale-app: signed by team ABCDE12345' $r/Library/Logs/$label.log"
 # An allowlist somebody else could write is not policy.
 n=$(ran $h)
@@ -535,7 +550,7 @@ package $h/fix/downloads/tailscale-app.pkg W5364U7YZB notarized "2026-12-10 09:0
 mkdir -p $h/fix/image; package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-10 09:00:00 +0000"
 print -r -- $h/fix/image > $h/fix/downloads/amneziavpn.dmg
 package $h/fix/downloads/engine-dj.pkg ABCDE12345 notarized "2026-12-10 09:00:00 +0000"
-print "Amnezia.app" > $h/fix/receipts/org.amnezia.pkg
+print "Applications/Amnezia.app" > $h/fix/receipts/org.amnezia.pkg; print / > $h/fix/receipts/org.amnezia.pkg.location   # installed from the root of the disk
 # What the vendor's installer does: the app on disk is the new version afterwards.
 print 'case $2 in
   *tailscale-app.pkg) print 2.0 > ${STUB_FIX:h}/Applications/Tail.app/Contents/CFBundleShortVersionString ;;
@@ -600,6 +615,14 @@ print Amnezia > $t/fix/opens-late
 n=$(grep -c 'amneziavpn.pkg' $h/log/installer)
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an app opened while its installer was fetched is not replaced — the cask waits, nothing failed" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'waiting for the app to be closed: amneziavpn (Amnezia.app)' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 && ! -e $t/.local/state/mac-update/helper/amneziavpn.failed ]]"
+# Opened later still — while the package was on its way to the helper and being checked: the
+# helper asks before it runs the installer, and is called off.
+command rm -f $t/fix/opens-late $r/assessed; print Amnezia > $t/fix/opens-on-check
+print 5.0 > $t/Applications/Amnezia.app/Contents/CFBundleShortVersionString
+package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-10 21:00:00 +0000"
+print "$today 0 0" > $t/.local/state/mac-update/day
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: an app opened while its package was being checked is not replaced — the helper is called off" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'waiting for the app to be closed: amneziavpn (Amnezia.app)' $t/.local/state/mac-update/last && grep -q 'refused amneziavpn: called off' $r/Library/Logs/$label.log"
 # A cask that also puts something in place besides its .pkg (a link to a command) is Homebrew's.
 t=$work/wired-linked; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
