@@ -579,8 +579,9 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
     else
       [[ $REPLY == same\ * ]] && same=1
       log "casks: the helper answered: $REPLY"
-      # What the cask closes after its installer (the installer's own script opens the app).
-      for name in ${(s:|:)after}; do
+      # What the cask closes after its installer (the installer's own script opens the app) —
+      # only where an installer ran: after «same» nothing is closed.
+      (( same )) || for name in ${(s:|:)after}; do
         for n in 1 2 3; do pkill -f -- $name 2>/dev/null && break; sleep 1; done
       done
       # The helper's word is not taken for the result: the app is looked at.
@@ -642,7 +643,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
 
 step_casks() {
   local json greedy info token pkg auto apps ids gone inst pkgs after version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
-  local -a names extra todo found behind known for_helper stale
+  local -a names extra todo found behind known for_helper stale held_back
   local -A by_id
   # The apps in the Applications folders that carry a bundle id the cask in hand names → `found`.
   apps_of() {
@@ -662,6 +663,10 @@ step_casks() {
   # here from the package receipts when the cask itself names none.
   helper_takes() {
     (( ${+helper_pins[$token]} )) || return 1
+    if (( ${held_back[(Ie)$token]} )); then   # `brew pin --cask`: the owner keeps it at its version
+      log "casks: $token is pinned in Homebrew — it is not given to the helper"
+      return 1
+    fi
     if [[ $inst == - ]]; then
       log "casks: $token is in the helper's allowlist, but its cask does more than run one .pkg — it waits for a terminal"
       return 1
@@ -686,12 +691,14 @@ step_casks() {
   (( scheduled )) && load_helper
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
   names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
+  held_back=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $json)"})
   # An app that updates itself and came from an installer (.pkg) is never in that list: Homebrew
   # reads the version on disk only where the cask is one app. The greedy list has it, by the
   # version Homebrew recorded at install — and with it every one-app cask whose record is stale
   # though the app is current, so only installer casks are taken from here.
   if greedy=$(brew outdated --cask --greedy-auto-updates --json=v2 2>> $log); then
     extra=(${(f)"$(jq -r '.casks[].name' <<< $greedy)"})
+    held_back+=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $greedy)"})
     extra=(${extra:|names})
   else
     failures+=("Homebrew: нет списка приложений с установщиком")

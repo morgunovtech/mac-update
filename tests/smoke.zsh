@@ -623,6 +623,12 @@ package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-10 21:00:
 print "$today 0 0" > $t/.local/state/mac-update/day
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an app opened while its package was being checked is not replaced — the helper is called off" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'waiting for the app to be closed: amneziavpn (Amnezia.app)' $t/.local/state/mac-update/last && grep -q 'refused amneziavpn: called off' $r/Library/Logs/$label.log"
+# A cask the owner pinned in Homebrew is not the helper's to upgrade.
+command rm -f $t/fix/opens-on-check
+print '{"casks":[{"name":"amneziavpn","pinned":true}]}' > $t/fix/outdated.json; cp $t/fix/outdated.json $t/fix/outdated-greedy.json
+print "$today 0 0" > $t/.local/state/mac-update/day
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled
+check "wired: a cask pinned in Homebrew is not given to the helper" zsh -c "[[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -q 'amneziavpn is pinned in Homebrew' $t/Library/Logs/mac-update/*.log"
 # A cask that also puts something in place besides its .pkg (a link to a command) is Homebrew's.
 t=$work/wired-linked; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
