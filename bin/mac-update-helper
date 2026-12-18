@@ -112,6 +112,8 @@ check_package() {  # $1 — a package file, $2 — the Team ID it must be signed
   # certificate of their own making is never looked at.
   local out line origin= notarized=0 id= cert= stamp= chain=0
   local -a lines
+  # Asked of Gatekeeper itself first: while it is switched off its verdicts mean nothing.
+  out=$($SPCTL --status 2>&1) && [[ $out == 'assessments enabled' ]] || { REPLY="Gatekeeper is switched off on this Mac"; return 1 }
   out=$($SPCTL --assess --type install -vv $1 2>&1) || { REPLY="Gatekeeper does not accept the package"; return 1 }
   for line in "${(@f)out}"; do
     case $line in
@@ -146,7 +148,6 @@ check_package() {  # $1 — a package file, $2 — the Team ID it must be signed
 
 serve() {
   local header= c token= size id floor=0 stamp left n=0 rc pkg= name= home=
-  local -a limit
   # launchd hands the connection over as stdin, stdout and stderr; only answers go back.
   { : >> $LOG } 2>/dev/null && exec 2>> $LOG || exec 2> /dev/null
   trap '' PIPE   # the other side may be gone by the time there is an answer
@@ -171,12 +172,17 @@ serve() {
   (( rc )) && refuse "the cask is not in the allowlist"
   id=$REPLY
   (( size > 0 && size <= MAX_BYTES )) || refuse "no package of that size is taken"
+  # A cask is served once there is a date to hold its packages to (`install` sets it).
+  [[ -r $DIR/floor/$token ]] || refuse "no date is kept for this cask yet — upgrade it once from a terminal, then install the helper again"
 
   own $DIR/work d && [[ $(stat -f %Lp $DIR/work) == 700 ]] || refuse "the helper's work folder is not root's own — install the helper again"
   # One package at a time. The lock is the kernel's: it goes with this process and with nothing
   # else, so there is no stale one to break and no moment when two hold it — the copy below
   # cannot be replaced by a second request between its check and its install.
   busy || refuse "busy with another package"
+  # `install` writes a new allowlist under the same lock: what was read before it is read again.
+  pinned $token && [[ $REPLY == $id ]] || refuse "the allowlist has just changed — ask again"
+  [[ -x $TIMEOUT ]] || refuse "no $TIMEOUT on this Mac: the installer would run with no time limit"
   pkg=$DIR/work/$token.pkg
   HELD=$pkg
 
@@ -197,25 +203,40 @@ serve() {
 
   check_package $pkg $id || refuse $REPLY
   stamp=$REPLY
-  [[ -r $DIR/floor/$token ]] && floor=$(<$DIR/floor/$token)
-  [[ $floor == <-> ]] || refuse "the record of the last package is damaged — install the helper again"
+  floor=$(<$DIR/floor/$token)
+  [[ $floor == <1-> ]] || refuse "the record of the last package is damaged — install the helper again"
   (( stamp >= floor )) || refuse "older than the package installed before (signed $(date -r $stamp -u '+%F'), the last one $(date -r $floor -u '+%F'))"
+  # A package is run once. Asked for again — the answer to the first time was lost, say — it is
+  # not run a second time: whoever asks gets no say in how often a vendor's script runs as root.
+  if (( stamp == floor )); then
+    print -r -- "same $token $id $stamp"
+    note "$token: this very package was installed before — not run again"
+    exit 0
+  fi
 
   # The installer gets the account's name the way Homebrew's sudo hands it over: some vendors'
   # scripts go by it. `env`, because zsh would take USERNAME=… for itself and leave root.
   [[ -r $DIR/owner ]] && { read -r name; read -r home } < $DIR/owner
   [[ $name =~ '^[A-Za-z0-9._-]{1,64}$' && $home == /* ]] || refuse "the helper does not know whose Mac this is — install it again"
+  # The date this package sets is written down before the installer runs and put in place after
+  # it: a package whose date cannot be kept is not installed.
+  NEXT=$DIR/floor/$token.new
+  { print -r -- $stamp > $NEXT } 2>/dev/null || refuse "the date of this package cannot be written down — nothing is installed"
   note "$token: installing, team $id, signed $(date -r $stamp -u '+%F %T') UTC, $size bytes"
-  [[ -x $TIMEOUT ]] && limit=($TIMEOUT -k 30 $INSTALL_LIMIT)
   /usr/bin/env -u LC_ALL USER=$name LOGNAME=$name USERNAME=$name HOME=$home \
-    $limit $INSTALLER -pkg $pkg -target / < /dev/null >> $LOG 2>&1
+    $TIMEOUT -k 30 $INSTALL_LIMIT $INSTALLER -pkg $pkg -target / < /dev/null >> $LOG 2>&1
   rc=$?
   if (( rc )); then
     print -r -- "failed: the installer ended with code $rc"
     note "$token: the installer ended with code $rc"
     exit 1
   fi
-  print -r -- $stamp > $DIR/floor/$token.new && mv -f $DIR/floor/$token.new $DIR/floor/$token
+  if ! mv -f $NEXT $DIR/floor/$token; then
+    print -r -- "failed: installed, but the date of the package was not kept — install the helper again"
+    note "$token: installed, and the date of the package was not kept"
+    exit 1
+  fi
+  NEXT=
   note "$token: installed"
   print -r -- "ok $token $id $stamp"
 }
@@ -255,6 +276,7 @@ install() {
   home=${home#NFSHomeDirectory: }
   [[ $home == /* ]] || { print -u2 "no home folder for $name"; exit 1 }
   [[ $SELF != $PROGRAM && -r $list ]] || { print -u2 "install runs from a checkout of the repository (no $list)"; exit 1 }
+  [[ -x $TIMEOUT ]] || { print -u2 "no $TIMEOUT on this Mac: the helper will not run an installer with no time limit"; exit 1 }
 
   mkdir -p ${PROGRAM:h} ${PLIST:h} ${LOG:h} ${SOCK:h} || exit 1
   # The helper's own folder is made, or made root's again, before anything is put into it.
@@ -274,23 +296,25 @@ install() {
   put $DIR/work/owner $DIR/owner 644 && print "answers to: $name (the installer is told so)"
   touch $LOG && chmod 644 $LOG
 
-  # The floor under each cask: the signature time of the installer Homebrew kept from the
-  # version on this Mac. A package signed before it will not be installed.
+  # The floor under each cask: the signature time of the newest package the helper installed,
+  # or of the installer Homebrew kept from the version on this Mac when that one is newer — read
+  # here, at install, and at no other time. A package signed before it will not be installed.
   for t in ${(ko)pins}; do
     floor=0
     [[ -r $DIR/floor/$t ]] && floor=$(<$DIR/floor/$t)
     [[ $floor == <-> ]] || floor=0
     found=$floor
     for d in $CASKROOMS; do
-      for f in $d/$t/*/*.pkg(N.); do
+      for f in $d/$t/[^.]*/**/*.pkg(N.); do
         check_package $f $pins[$t] && (( REPLY > found )) && found=$REPLY
       done
     done
     (( found > floor )) && print -r -- $found > $DIR/floor/$t
     if (( found )); then
-      print "  $t — team $pins[$t], nothing signed before $(date -r $found -u '+%F') is installed"
+      print "  $t — team $pins[$t], only a package signed after $(date -r $found -u '+%F %T') UTC is installed"
     else
-      print "  $t — team $pins[$t], no installer of it on this Mac yet: the first one sets the date"
+      rm -f $DIR/floor/$t
+      print "  $t — team $pins[$t], NOT served yet: Homebrew keeps no installer of it here, so there is no date to hold its packages to. Upgrade it once from a terminal (brew upgrade --cask $t), then run this again."
     fi
   done
   for f in $DIR/floor/*(N.); do (( ${+pins[${f:t}]} )) || rm -f $f; done   # no longer in the allowlist
@@ -331,7 +355,9 @@ install() {
 </dict>
 </plist>
 PLIST_END
-  if cmp -s $new $PLIST && $LAUNCHCTL print system/$LABEL >/dev/null 2>&1; then
+  # The socket is the door: it must be the installing account's and nobody else's.
+  door() { [[ -S $SOCK && $(stat -f '%u %Lp' $SOCK 2>/dev/null) == "$uid 600" ]] }
+  if cmp -s $new $PLIST && $LAUNCHCTL print system/$LABEL >/dev/null 2>&1 && door; then
     rm -f $new   # nothing changed: the loaded daemon stays as it is
   else
     chmod 644 $new && { (( EUID )) || chown root:wheel $new } && mv -f $new $PLIST || exit 1
@@ -340,6 +366,13 @@ PLIST_END
     for t in 1 2 3 4 5 6 7 8 9 10; do $LAUNCHCTL print system/$LABEL >/dev/null 2>&1 || break; sleep 0.5; done
     $LAUNCHCTL bootstrap system $PLIST 2>/dev/null || { sleep 2; $LAUNCHCTL bootstrap system $PLIST } \
       || { print -u2 "launchd did not take $PLIST"; exit 1 }
+    for t in 1 2 3 4 5 6 7 8 9 10; do door && break; sleep 0.5; done
+    if ! door; then
+      $LAUNCHCTL bootout system/$LABEL 2>/dev/null
+      rm -f $PLIST $SOCK
+      print -u2 "launchd did not make $SOCK the socket of account $uid alone (found: $(stat -f 'owner %u, mode %Lp' $SOCK 2>/dev/null || print nothing)) — the helper is switched off again"
+      exit 1
+    fi
     print "LaunchDaemon: $PLIST, loaded"
   fi
   print "socket: $SOCK · log: $LOG"
@@ -356,8 +389,8 @@ uninstall() {
 
 # Set here and not in `serve`: a trap set inside a function ends with the function, after its
 # own variables are gone.
-HELD=
-trap '[[ -n $HELD ]] && rm -f $HELD' EXIT
+HELD= NEXT=
+trap '[[ -n $HELD ]] && rm -f $HELD; [[ -n $NEXT ]] && rm -f $NEXT' EXIT
 trap 'exit 130' INT TERM HUP
 case ${1:-} in
   serve|install|uninstall) $1 ;;

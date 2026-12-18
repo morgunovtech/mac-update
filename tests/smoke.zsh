@@ -7,6 +7,8 @@
 # macOS only: the script leans on the system's date, stat and timeout.
 emulate -L zsh
 setopt pipe_fail
+# As root the helper would take the real system for its root, not the throwaway one.
+(( EUID )) || { print -u2 "tests/smoke.zsh is never run as root"; exit 1 }
 
 here=${0:A:h}
 script=${here:h}/bin/mac-update
@@ -29,7 +31,7 @@ case "$*" in
     cat $STUB_FIX/outdated-greedy.json 2>/dev/null || cat $STUB_FIX/outdated.json 2>/dev/null || print "{\"casks\":[]}" ;;
   "info --cask --json=v2 --installed") cat $STUB_FIX/installed.json 2>/dev/null || print "{\"casks\":[]}" ;;
   "upgrade --cask "*) [[ -z $STUB_UPGRADE_FAIL ]] ;;
-  "fetch --cask "*) [[ -z $STUB_FETCH_FAIL ]] ;;
+  "fetch --cask "*) [[ -z $STUB_FETCH_FAIL ]] && : > $STUB_LOG/fetched ;;
   "--cache --cask "*) print -r -- $STUB_FIX/downloads/$3.*(N[1]) ;;
   "--caskroom") print -r -- $STUB_FIX/Caskroom ;;
   "list --cask --versions "*)
@@ -55,11 +57,19 @@ case "$*" in
   "read "*"/Applications/Mac Update Channel.app/Contents/Info CFBundleIdentifier") print tech.morgunov.channel ;;
   *) exit 1 ;;
 esac'
-stub pgrep 'print -r -- "$*" >> $STUB_LOG/pgrep; [[ "$*" == *"/Open "* ]]'
+# An app named in $STUB_FIX/opens-late is opened once Homebrew has fetched an installer.
+stub pgrep 'print -r -- "$*" >> $STUB_LOG/pgrep; [[ "$*" == *"/Open "* ]] && exit 0
+[[ -r $STUB_FIX/opens-late && -e $STUB_LOG/fetched && "$*" == *"/$(<$STUB_FIX/opens-late)"* ]]'
 # The system domain (the helper's daemon) is remembered: loaded after bootstrap, gone after bootout.
 stub launchctl 'print -r -- "$*" >> $STUB_LOG/launchctl
 case "$1 $2" in
-  "bootstrap system") : > $STUB_LOG/daemon ;;
+  "bootstrap system") : > $STUB_LOG/daemon
+    # launchd makes the socket the plist asks for.
+    sock=$(sed -n "/SockPathName/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}" $3)
+    if [[ -n $sock ]]; then
+      command rm -f $sock
+      zsh -fc "zmodload zsh/net/socket && zsocket -l \$1" - $sock && chmod ${STUB_SOCKET_MODE:-600} $sock
+    fi ;;
   "bootout system/"*) [[ -e $STUB_LOG/daemon ]] || exit 3; command rm -f $STUB_LOG/daemon ;;
   "print system/"*) [[ -e $STUB_LOG/daemon ]] ;;
 esac'
@@ -84,7 +94,11 @@ case $1 in
   --pkg-info) [[ -r $STUB_FIX/receipts/$2 ]] || exit 1; print "package-id: $2"; print "volume: /"; print "location: Applications" ;;
   --only-dirs) cat $STUB_FIX/receipts/$3 2>/dev/null ;;
 esac'
-stub spctl 'f=${@[-1]}
+stub spctl 'if [[ $1 == --status ]]; then
+  [[ -n $STUB_ASSESSMENTS_OFF ]] && { print "assessments disabled"; exit 1 }
+  print "assessments enabled"; exit 0
+fi
+f=${@[-1]}
 case $(sed -n "s/^state=//p" $f) in
   notarized)
     print -u2 "$f: accepted"; print -u2 "source=Notarized Developer ID"
@@ -364,15 +378,23 @@ package() {  # file, team, state, when it was signed; then the team in the certi
   print -r -- "team=$2"$'\n'"state=$3"$'\n'"stamp=$4"$'\n'"chain=${5:-$2}"$'\n'"name=${6:-Test Vendor}" > $1
 }
 ran() { [[ -e $1/log/installer ]] && wc -l < $1/log/installer | tr -d ' ' || print 0 }   # times the installer ran
-h=$work/helper; r=$h/root; d=$r/var/db/$label; mkdir -p $h/log $h/fix $r/opt/homebrew/Caskroom/zoom/7.0
+h=$work/helper; r=$short/alone; ROOT=$r; d=$r/var/db/$label; mkdir -p $h/log $h/fix $r/opt/homebrew/Caskroom/zoom/7.0
 package $r/opt/homebrew/Caskroom/zoom/7.0/zoom.pkg BJ4HAAB9B3 notarized "2026-10-30 11:57:41 +0000"
+package $r/opt/homebrew/Caskroom/tailscale-app/1.0/Tailscale.pkg W5364U7YZB notarized "2026-06-15 10:00:00 +0000"
+package $r/opt/homebrew/Caskroom/garmin-express/8.0/Installer/Garmin.pkg 72ES32VZUA notarized "2026-12-16 08:00:00 +0000"
+package $r/opt/homebrew/Caskroom/garmin-express/.metadata/8.0/stray.pkg 72ES32VZUA notarized "2027-01-01 00:00:00 +0000"
 out=$(as_root $h install 2>&1)
 check "helper install: the script and the allowlist are copied" zsh -c "cmp -s $helper $r/Library/PrivilegedHelperTools/$label && cmp -s ${here:h}/share/helper-allowlist $d/allowlist"
 check "helper install: a valid LaunchDaemon that runs that copy, one run a connection" zsh -c "plutil -lint $r/Library/LaunchDaemons/$label.plist && grep -q '<string>$r/Library/PrivilegedHelperTools/$label</string>' $r/Library/LaunchDaemons/$label.plist && grep -q inetdCompatibility $r/Library/LaunchDaemons/$label.plist"
 check "helper install: the socket is the installing account's alone" zsh -c "[[ \$(plutil -extract Sockets.Listeners.SockPathOwner raw $r/Library/LaunchDaemons/$label.plist) == $UID && \$(plutil -extract Sockets.Listeners.SockPathMode raw $r/Library/LaunchDaemons/$label.plist) == 384 ]]"
 check "helper install: the work folder is closed to everybody else" test "$(stat -f %Lp $d/work)" = 700
-check "helper install: it is loaded, and says whom it trusts" eval 'grep -q "^bootstrap system " $h/log/launchctl && [[ $out == *"tailscale-app — team W5364U7YZB"* ]]'
+check "helper install: it is loaded, says whom it trusts, and which cask it does not serve yet" eval 'grep -q "^bootstrap system " $h/log/launchctl && [[ $out == *"tailscale-app — team W5364U7YZB, only a package signed after 2026-06-15"* && $out == *"engine-dj — team XV2563R65Q, NOT served yet"* && ! -e $d/floor/engine-dj ]]'
 check "helper install: the installer Homebrew kept sets the date nothing older passes" test "$(cat $d/floor/zoom)" = "$(date -j -u -f '%F %T %z' '2026-10-30 11:57:41 +0000' +%s)"
+check "helper install: an installer kept in a folder of its own counts, Homebrew's own records do not" test "$(cat $d/floor/garmin-express)" = "$(date -j -u -f '%F %T %z' '2026-12-16 08:00:00 +0000' +%s)"
+check "helper install: the socket launchd made is the installing account's alone" zsh -c "[[ -S $r/var/run/$label.sock && \$(stat -f '%u %Lp' $r/var/run/$label.sock) == '$UID 600' ]]"
+mkdir -p $h/doorlog
+out=$(STUB_SOCKET_MODE=666 HOME=$h STUB_LOG=$h/doorlog STUB_FIX=$h/fix MAC_UPDATE_TEST_ROOT=$short/door MAC_UPDATE_TEST_BIN=$stubs zsh $helper install 2>&1); rc=$?
+check "helper install: a socket open to others is not left in place" eval '[[ $rc != 0 && $out == *"switched off again"* && ! -e $short/door/Library/LaunchDaemons/$label.plist && ! -e $short/door/var/run/$label.sock ]]'
 n=$(grep -c '^bootstrap ' $h/log/launchctl)
 as_root $h install >/dev/null 2>&1
 check "helper install: a second one does not reload an unchanged daemon" test "$(grep -c '^bootstrap ' $h/log/launchctl)" -eq "$n"
@@ -393,6 +415,8 @@ package $p/other-team.pkg ABCDE12345 notarized "2026-12-01 10:00:00 +0000"
 refused "a package signed by another team" "signed by team ABCDE12345, the allowlist pins W5364U7YZB" tailscale-app $p/other-team.pkg
 refused "the right package for the wrong cask" "the allowlist pins BJ4HAAB9B3" zoom $p/good.pkg
 refused "a cask that is not in the allowlist" "not in the allowlist" some-other-cask $p/good.pkg
+package $p/engine.pkg XV2563R65Q notarized "2026-12-01 10:00:00 +0000"
+refused "a cask it keeps no date for" "no date is kept for this cask yet" engine-dj $p/engine.pkg
 package $p/unsigned.pkg W5364U7YZB unsigned ""
 refused "an unsigned package" "Gatekeeper does not accept" tailscale-app $p/unsigned.pkg
 package $p/unnotarized.pkg W5364U7YZB unnotarized "2026-12-01 10:00:00 +0000"
@@ -406,6 +430,7 @@ refused "a package with no trusted timestamp" "no trusted timestamp" tailscale-a
 package $p/older.pkg W5364U7YZB notarized "2026-06-01 10:00:00 +0000"
 refused "a package older than the one installed before" "older than the package installed before" tailscale-app $p/older.pkg
 STUB_GATEKEEPER_OFF=1 refused "everything while Gatekeeper is switched off" "Gatekeeper is switched off" tailscale-app $p/good.pkg
+STUB_ASSESSMENTS_OFF=1 refused "everything while Gatekeeper says its assessments are disabled" "Gatekeeper is switched off" tailscale-app $p/good.pkg
 # Path tricks. There is no path in a request, so they can only be tried on the cask's name
 # and on the size.
 for t in ../tailscale-app tailscale-app/../zoom /etc/tailscale-app '.' 'tailscale-app zoom' 'Tailscale-App' 'tailscale-app;id' '$(id)' "tailscale-app"$'\t'; do
@@ -432,9 +457,10 @@ package $p/newer.pkg W5364U7YZB notarized "2026-12-10 09:00:00 +0000"
 out=$(ask $h tailscale-app $p/newer.pkg)
 check "helper: a link planted where its copy goes is not followed" eval '[[ $out == "ok "* && $(<$h/target) == keep ]]'
 # More bytes than the size says: only that many are taken, and that is what gets checked.
-{ cat $p/newer.pkg; print "state=unsigned" } > $p/padded.pkg
-out=$(ask $h tailscale-app $p/padded.pkg $(stat -f %z $p/newer.pkg))
-check "helper: bytes past the stated size are not part of the package" eval '[[ $out == "ok "* ]] && cmp -s $p/newer.pkg $h/log/installed.pkg'
+package $p/newer2.pkg W5364U7YZB notarized "2026-12-10 10:00:00 +0000"
+{ cat $p/newer2.pkg; print "state=unsigned" } > $p/padded.pkg
+out=$(ask $h tailscale-app $p/padded.pkg $(stat -f %z $p/newer2.pkg))
+check "helper: bytes past the stated size are not part of the package" eval '[[ $out == "ok "* ]] && cmp -s $p/newer2.pkg $h/log/installed.pkg'
 n=$(ran $h)
 ( zmodload zsh/system; zsystem flock $d/lock && { : > $h/locked; sleep 20 } ) &
 holder=$!
@@ -442,12 +468,21 @@ i=0; until [[ -e $h/locked ]] || (( ++i > 50 )); do sleep 0.1; done
 refused "a second package while one is being installed" "busy with another package" tailscale-app $p/newer.pkg
 check "helper install: not while a package is being installed" zsh -c "! HOME=$h STUB_LOG=$h/log MAC_UPDATE_TEST_ROOT=$r MAC_UPDATE_TEST_BIN=$stubs zsh $helper install >/dev/null 2>&1"
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
-out=$(ask $h tailscale-app $p/newer.pkg)
+package $p/newer3.pkg W5364U7YZB notarized "2026-12-10 11:00:00 +0000"
+out=$(ask $h tailscale-app $p/newer3.pkg)
 check "helper: the lock goes with the process that held it" eval '[[ $out == "ok "* ]]'
 n=$(ran $h)
+# A package is run once: asked for again, it is not run a second time.
+out=$(ask $h tailscale-app $p/newer3.pkg)
+check "helper: the same package again is answered, not run again" eval '[[ $out == "same tailscale-app W5364U7YZB "<-> && $(ran $h) == $n ]]'
+# The date a package sets is written down before its installer runs.
+package $p/newer4.pkg W5364U7YZB notarized "2026-12-10 12:00:00 +0000"
+chmod 555 $d/floor
+refused "a package whose date it cannot write down" "cannot be written down" tailscale-app $p/newer4.pkg
+chmod 755 $d/floor
 package $p/zoom.pkg BJ4HAAB9B3 notarized "2026-12-11 09:00:00 +0000"
 out=$(STUB_INSTALLER_FAIL=1 ask $h zoom $p/zoom.pkg)
-check "helper: an installer that fails is a failure, and the date before it stays" eval '[[ $out == "failed: the installer ended with code 1" && $(<$d/floor/zoom) == $(date -j -u -f "%F %T %z" "2026-10-30 11:57:41 +0000" +%s) ]]'
+check "helper: an installer that fails is a failure, and the date before it stays" eval '[[ $out == "failed: the installer ended with code 1" && $(<$d/floor/zoom) == $(date -j -u -f "%F %T %z" "2026-10-30 11:57:41 +0000" +%s) && ! -e $d/floor/zoom.new ]]'
 check "helper: its log says what it did and what it refused" zsh -c "grep -q '] tailscale-app: installed$' $r/Library/Logs/$label.log && grep -q '] refused tailscale-app: signed by team ABCDE12345' $r/Library/Logs/$label.log"
 # An allowlist somebody else could write is not policy.
 n=$(ran $h)
@@ -467,8 +502,13 @@ check "helper uninstall: the daemon, the script and its folder are gone, the log
 #    record follows. An open app still waits; a cask outside the allowlist, or one that does
 #    more than run a .pkg, waits for Touch ID as before; what the helper refuses is a failed
 #    step, tried once a day. No step calls sudo.
-h=$work/wired; r=$short/root; s=$h/.local/state/mac-update; mkdir -p $h/fix/downloads $h/fix/receipts $h/log
+h=$work/wired; r=$short/root; ROOT=$r; s=$h/.local/state/mac-update; mkdir -p $h/fix/downloads $h/fix/receipts $h/log
+# The installers Homebrew keeps of the versions on this Mac: they give the helper its dates.
+for t id in tailscale-app W5364U7YZB amneziavpn X7UJ388FXK engine-dj XV2563R65Q zoom BJ4HAAB9B3 garmin-express 72ES32VZUA; do
+  package $r/opt/homebrew/Caskroom/$t/0.9/$t.pkg $id notarized "2026-06-01 00:00:00 +0000"
+done
 ROOT=$r as_root $h install >/dev/null 2>&1
+command rm -f $r/var/run/$label.sock   # the stand-in launchd only made it; here it is listened on
 ( zmodload zsh/net/socket; zsocket -l $r/var/run/$label.sock || exit 1
   l=$REPLY
   while zsocket -a $l; do
@@ -485,7 +525,7 @@ app $h "Open Garmin" com.garmin.renu.client 8.0 8
 cask() {  # token, the version Homebrew recorded: a Caskroom entry with the installer of that version in it
   mkdir -p $h/fix/Caskroom/$1/$2 $h/fix/Caskroom/$1/.metadata/$2/20261201000000.000/Casks
   print old > $h/fix/Caskroom/$1/$2/$1-$2.pkg
-  print '{"source":{"version":"'$2'","tap":"homebrew/cask"},"time":1}' > $h/fix/Caskroom/$1/.metadata/INSTALL_RECEIPT.json
+  print '{"source":{"version":"'$2'","tap":"homebrew/cask"},"uninstall_artifacts":[{"uninstall":[{"pkgutil":"old.id"}]}],"time":1}' > $h/fix/Caskroom/$1/.metadata/INSTALL_RECEIPT.json
 }
 cask tailscale-app 1.0; cask amneziavpn 5.0; cask engine-dj 5.3; cask zoom 7.0
 package $h/fix/downloads/tailscale-app.pkg W5364U7YZB notarized "2026-12-10 09:00:00 +0000"
@@ -494,7 +534,10 @@ print -r -- $h/fix/image > $h/fix/downloads/amneziavpn.dmg
 package $h/fix/downloads/engine-dj.pkg ABCDE12345 notarized "2026-12-10 09:00:00 +0000"
 print "Amnezia.app" > $h/fix/receipts/org.amnezia.pkg
 # What the vendor's installer does: the app on disk is the new version afterwards.
-print 'case $2 in *tailscale-app.pkg) print 2.0 > ${STUB_FIX:h}/Applications/Tail.app/Contents/CFBundleShortVersionString ;; esac' > $h/fix/on-install
+print 'case $2 in
+  *tailscale-app.pkg) print 2.0 > ${STUB_FIX:h}/Applications/Tail.app/Contents/CFBundleShortVersionString ;;
+  *amneziavpn.pkg) print 5.1 > ${STUB_FIX:h}/Applications/Amnezia.app/Contents/CFBundleShortVersionString ;;
+esac' > $h/fix/on-install
 print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"}]}' > $h/fix/outdated.json
 print '{"casks":[{"name":"amneziavpn"},{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"},{"name":"tailscale-app"},{"name":"zoom"},{"name":"garmin-express"}]}' > $h/fix/outdated-greedy.json
 jq -n '{casks: [
@@ -507,6 +550,8 @@ jq -n '{casks: [
   {token: "stranger",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Stranger.app"}]}, {pkg: ["Stranger.pkg"]}]},
   {token: "scripted",      auto_updates: false, version: "1.1", artifacts: [{uninstall: [{delete: "/Applications/Scripted.app"}]}, {pkg: ["Scripted.pkg", {choices: []}]}]}]}' > $h/fix/info.json
 print "scripted ABCDE12345" >> $r/var/db/$label/allowlist   # in the allowlist, and still not the helper's to install
+print 1 > $r/var/db/$label/floor/scripted
+print "undated ABCDE12345" >> $r/var/db/$label/allowlist    # in the allowlist, and the helper keeps no date for it
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 lg=$h/Library/Logs/mac-update/$today.log
 check "wired: the cask whose app updates itself goes to the helper at once, and so does the plain one" grep -qx "installed by the root helper: tailscale-app amneziavpn" $s/last
@@ -514,6 +559,8 @@ check "wired: the installers are fetched by Homebrew, never upgraded by it" zsh 
 check "wired: the helper ran each installer once, from root's copy" zsh -c "[[ \$(grep -c . $h/log/installer) == 2 ]] && grep -q -- '-pkg $r/var/db/$label/work/tailscale-app.pkg -target /' $h/log/installer"
 check "wired: a package inside a disk image is found by the name its cask gives it, and the image is let go" zsh -c "grep -q -- '-pkg $r/var/db/$label/work/amneziavpn.pkg' $h/log/installer && grep -q '^detach ' $h/log/hdiutil"
 check "wired: Homebrew's record follows — the folders, the receipt, the installer it keeps" zsh -c "[[ -d $h/fix/Caskroom/tailscale-app/2.0 && -d $h/fix/Caskroom/tailscale-app/.metadata/2.0 && ! -e $h/fix/Caskroom/tailscale-app/1.0 && ! -e $h/fix/Caskroom/tailscale-app/.metadata/1.0 ]] && jq -e '.source.version == \"2.0\" and .source.tap == \"homebrew/cask\"' $h/fix/Caskroom/tailscale-app/.metadata/INSTALL_RECEIPT.json && cmp -s $h/fix/downloads/tailscale-app.pkg $h/fix/Caskroom/tailscale-app/2.0/Tailscale-2.0.pkg && [[ ! -e $h/fix/Caskroom/tailscale-app/2.0/tailscale-app-1.0.pkg ]]"
+check "wired: the receipt gets the version and how to uninstall it" zsh -c "jq -e '.source.version == \"2.0\" and .uninstall_artifacts[0].uninstall[0].pkgutil == \"com.tailscale.ipn.macsys\" and (.uninstall_artifacts | length) == 1' $h/fix/Caskroom/tailscale-app/.metadata/INSTALL_RECEIPT.json >/dev/null"
+check "wired: an app known only from the package's receipt is looked at after the installer too" zsh -c "grep -q 'casks: Homebrew now records amneziavpn at 5.1' $lg && [[ \$(<$h/Applications/Amnezia.app/Contents/CFBundleShortVersionString) == 5.1 ]]"
 check "wired: the app its installer opens is closed again, as its cask asks" grep -qx -- "-f -- /Applications/Tail.app" $h/log/pkill
 check "wired: an open app is not replaced — named, and left to its own updater" zsh -c "grep -qx 'behind, left to their own updater: zoom garmin-express' $s/last && grep -q 'casks: zoom waits — Open Zoom.app is open' $lg"
 check "wired: an app outside the Applications folders does not count as the cask's open app" zsh -c "! grep -q 'Open Elsewhere' $lg"
@@ -523,6 +570,7 @@ check "wired: a refused cask keeps Homebrew's record as it was" test -d $h/fix/C
 check "wired: no step called sudo" test ! -e $h/log/sudo
 out=$(MAC_UPDATE_TEST_ROOT=$r run_in $h status)
 check "wired: status says the helper is installed, for which casks, and what it last did" eval '[[ $out == *"root helper: installed — runs the vendor'"'"'s signed installer for: amneziavpn, engine-dj, garmin-express, scripted, tailscale-app, zoom"* && $out == *"] amneziavpn: installed"* ]]'
+check "wired: status names the cask the helper does not serve yet" eval '[[ $out == *"root helper: not served yet (upgrade once from a terminal, then install the helper again): undated"* ]]'
 # The same day again: the failed step is tried again, the refused installer is not sent again;
 # the casks the helper installed are no longer behind.
 print '{"casks":[{"name":"engine-dj"},{"name":"stranger"},{"name":"scripted"}]}' > $h/fix/outdated.json
@@ -536,6 +584,21 @@ print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks
 command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
 STUB_FETCH_FAIL=1 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled
 check "wired: a download that failed is a failed step, and is not held against the installer" zsh -c "grep -q '^result: FAILED — помощник, amneziavpn: установщик не скачался' $t/.local/state/mac-update/last && [[ ! -e $t/.local/state/mac-update/helper/amneziavpn.failed ]]"
+# The app is opened while its installer is being fetched: nothing is sent, the cask waits.
+t=$work/wired-late; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
+print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
+command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
+print Amnezia > $t/fix/opens-late
+n=$(grep -c 'amneziavpn.pkg' $h/log/installer)
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: an app opened while its installer was fetched is not replaced — the cask waits, nothing failed" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'waiting for the app to be closed: amneziavpn (Amnezia.app)' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 && ! -e $t/.local/state/mac-update/helper/amneziavpn.failed ]]"
+# A cask that also puts something in place besides its .pkg (a link to a command) is Homebrew's.
+t=$work/wired-linked; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
+print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
+command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
+jq '(.casks[] | select(.token == "amneziavpn") | .artifacts) += [{binary: ["/Applications/Amnezia.app/Contents/MacOS/amnezia"]}]' $t/fix/info.json > $t/fix/info.new && mv $t/fix/info.new $t/fix/info.json
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: a cask that installs more than its one .pkg is not the helper's — it waits for Touch ID" zsh -c "(( $rc == 0 )) && grep -qx 'waiting for Touch ID (run mac-update in a terminal): amneziavpn' $t/.local/state/mac-update/last && ! grep -q 'fetch --cask' $t/log/brew"
 # Homebrew's record does not follow (here: it does not go by the folders' names). The folders go
 # back as they were, the run says so, and the installer is not run a second time for that
 # version: later runs only try the record again, and status lists the cask until it follows.
@@ -543,6 +606,7 @@ t=$work/wired-stale; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
 command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
 n=$(grep -c 'amneziavpn.pkg' $h/log/installer)
+package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-11 09:00:00 +0000"   # a newer one than the helper ran before
 STUB_RECORD_STUCK=5.0 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "stale record: the install counts, the record is a failed step, the folders are back as they were" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — amneziavpn обновлён, а Homebrew помнит прежнюю версию' $t/.local/state/mac-update/last && grep -qx 'installed by the root helper: amneziavpn' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 && -d $t/fix/Caskroom/amneziavpn/.metadata/5.0 && ! -e $t/fix/Caskroom/amneziavpn/5.1 && -e $t/fix/Caskroom/amneziavpn/5.0/amneziavpn-5.0.pkg ]]"
 STUB_RECORD_STUCK=5.0 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
@@ -563,11 +627,22 @@ MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 check "wired: once its app is closed the cask is upgraded, and the corrected installer passes" zsh -c "(( $rc == 0 )) && grep -qx 'installed by the root helper: zoom engine-dj' $s/last"
 check "wired: a version with a comma in it is recorded too" test -d "$h/fix/Caskroom/engine-dj/.metadata/5.4,abc"
 check "wired: after five days the open app is reported — to be closed, no terminal needed" zsh -c "grep -qx 'behind, their own updater did not catch up (close the app, the next scheduled run upgrades it): garmin-express (5 d, Open Garmin.app is open)' $s/last && jq -e '.heartbeat == false and any(.items[]; .level == \"warning\" and (.text | contains(\"обновятся при следующем прогоне\")) and (.text | contains(\"открыто Open Garmin.app\")))' $s/report.json"
+# The app is put back to an older version after the helper installed the new one: it is behind,
+# whatever the helper's own note says, and goes to the helper again — which does not run the
+# same package twice, so the run says the app is behind and leaves it to the owner.
+print 1.0 > $h/Applications/Tail.app/Contents/CFBundleShortVersionString
+print 'case $2 in *tailscale-app.pkg) print 2.0 > ${STUB_FIX:h}/Applications/Tail.app/Contents/CFBundleShortVersionString ;; esac' > $h/fix/on-install
+print '{"casks":[{"name":"tailscale-app"}]}' > $h/fix/outdated-greedy.json; print '{"casks":[]}' > $h/fix/outdated.json
+n=$(grep -c 'tailscale-app.pkg' $h/log/installer)
+print "$today 0 0" > $s/day
+MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "wired: an app put back to an older version is not taken for a stale record, and the same package is not run twice" zsh -c "(( $rc != 0 )) && [[ \$(grep -c 'tailscale-app.pkg' $h/log/installer) == $n ]] && grep -q '^result: FAILED — помощник, tailscale-app: установщик отработал, а приложение осталось на 1.0/1' $s/last && grep -q 'tailscale-app: this very package was installed before' $r/Library/Logs/$label.log"
 # An installer that ran and left the app where it was is a failure, not an upgrade.
 t=$work/wired-stuck; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 command rm -rf $t/fix/Caskroom/zoom; ( h=$t; cask zoom 7.0 )
 print 7.0 > $t/Applications/Zoom.app/Contents/CFBundleShortVersionString
 print ': nothing' > $t/fix/on-install
+package $t/fix/downloads/zoom.pkg BJ4HAAB9B3 notarized "2026-12-13 09:00:00 +0000"
 kill $listener 2>/dev/null; wait $listener 2>/dev/null; command rm -f $r/var/run/$label.sock
 ( zmodload zsh/net/socket; zsocket -l $r/var/run/$label.sock || exit 1
   l=$REPLY
@@ -581,6 +656,20 @@ n=0; until [[ -S $r/var/run/$label.sock ]] || (( ++n > 50 )); do sleep 0.1; done
 print '{"casks":[{"name":"zoom"}]}' > $t/fix/outdated-greedy.json; print '{"casks":[]}' > $t/fix/outdated.json
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an installer that left the app at the old version is a failed step, and nothing is recorded" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, zoom: установщик отработал, а приложение осталось на 7.0/7' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/zoom/7.0 && ! -e $t/.local/state/mac-update/helper/zoom ]]"
+# The same for an app known only from the package's receipt; and an installer after which the
+# app is not there at all is no upgrade either.
+print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
+command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
+print 5.0 > $t/Applications/Amnezia.app/Contents/CFBundleShortVersionString
+package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-12 09:00:00 +0000"
+print "$today 0 0" > $t/.local/state/mac-update/day
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: so is one that left an app known from its receipt at the old version" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, amneziavpn: установщик отработал, а приложение осталось на 5.0/5' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 ]]"
+print 'command rm -rf ${STUB_FIX:h}/Applications/Amnezia.app' > $t/fix/on-install
+package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-13 09:00:00 +0000"
+command rm -f $t/.local/state/mac-update/helper/amneziavpn.failed; print "$today 0 0" > $t/.local/state/mac-update/day
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: an installer after which the app is gone is a failed step, and nothing is recorded" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, amneziavpn: установщик отработал, а приложения «Amnezia.app» после него нет' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 && ! -e $t/.local/state/mac-update/helper/amneziavpn ]]"
 kill $listener 2>/dev/null; wait $listener 2>/dev/null; listener=
 # Without the helper — no socket — the same casks are handled as before it existed.
 t=$work/unwired; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
