@@ -1,0 +1,28 @@
+# The starter ~/.config/topgrade.toml: `mac-update install` writes it where there is none.
+# mac-update runs topgrade with this file every day with nobody at the keyboard, so nothing
+# here may ask a question or call sudo. Left out on purpose:
+#   system, tailscale — need a password (mac-update installs the macOS updates that need none;
+#                       Tailscale updates itself);
+#   mas               — needs root; the App Store updates its apps itself, and mac-update in a
+#                       terminal runs mas;
+#   brew_cask         — mac-update upgrades casks itself: it skips what needs Touch ID and
+#                       what is open;
+#   chezmoi           — would pull and apply over settings not saved yet;
+#   uv                — its `uv cache prune` waits five minutes for every running `uv run`
+#                       and then fails; forcing it would delete environments in use. The two
+#                       commands below do the step's work and prune only when nothing holds
+#                       the cache.
+[misc]
+disable = ["mas", "containers", "colima", "node", "github_cli_skills", "system", "tailscale", "brew_cask", "chezmoi", "uv"]
+ask_retry = false
+assume_yes = true
+cleanup = true
+notify_end = "never"
+
+[brew]
+autoremove = true
+
+[commands]
+"uv tools and Pythons" = "if command -v uv >/dev/null; then uv tool upgrade --all && uv python upgrade; else echo 'uv is not installed, skipped'; fi"
+"uv cache" = "if command -v uv >/dev/null; then UV_LOCK_TIMEOUT=10 uv cache prune 2>&1 || echo 'the uv cache is held by a running uv, skipped'; fi"
+"Brewfile" = "brew bundle dump --force --file=$HOME/Brewfile && echo 'Brewfile written'"

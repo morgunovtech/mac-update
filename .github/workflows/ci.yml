@@ -24,8 +24,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Add the project's own checks here. Ready-made layouts to copy from:
-  #   Python bot (ruff, pytest, pip-audit, docker build) — Tofs_DevOps_bot/.github/workflows/ci.yml
-  #   Static site / Pages Functions — about-me-page/.github/workflows/ci.yml
-  #   Vite + TS app with browser smoke — FoundYou/.github/workflows/ci.yml
-  #   Node + node:test + npm audit — good-pass/.github/workflows/ci.yml
+  # The script needs macOS to run (date -j, stat -f, softwareupdate), and macOS runners cost a
+  # private repository ten times the minutes: here only that it parses. The smoke test
+  # (tests/smoke.zsh) runs on the Mac, before every merge, from `land`.
+  syntax:
+    name: syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+      - run: zsh -n bin/mac-update && zsh -n tests/smoke.zsh

@@ -1,40 +1,74 @@
-# Название проекта
+# mac-update
 
-Одна-две фразы: что делает проект и для кого.
+A Mac that updates itself once a day with nobody at the keyboard: Homebrew formulae and casks, command-line tools, macOS updates that need no restart. It never calls `sudo` unattended, never opens a dialog, and tells a [TofsDevOps](https://github.com/morgunovtech/Tofs_DevOps_bot) heartbeat how the day went.
 
-## Запуск
+One zsh script and a LaunchAgent. Needs macOS on Apple Silicon or Intel, [Homebrew](https://brew.sh), [topgrade](https://github.com/topgrade-rs/topgrade) and `jq` (ships with macOS).
 
-```bash
-# команды для локального запуска
-```
-
-## Проверка
+## Install
 
 ```bash
-# команды тестов и линтеров — те же, что запускает CI
+gh repo clone morgunovtech/mac-update ~/mac-update
 ```
 
-## Деплой
+```bash
+~/mac-update/bin/mac-update install
+```
 
-Где работает (Railway, Cloudflare Pages/Workers, VPS…), из какой ветки и как проверить, что деплой прошёл.
+`install` copies the script to `~/.local/bin/mac-update`, writes `~/Library/LaunchAgents/tech.morgunov.mac-update.plist` and loads it; when there is no `~/.config/topgrade.toml` it writes the starter one from `share/`. From then on a scheduled run pulls this checkout (when it is on `main` and clean) and takes a newer script from it, so a merged change reaches every Mac by itself on its next run.
 
-## Что проект создаёт снаружи
+| Command | What it does |
+|---|---|
+| `mac-update status` | the last run and what is waiting |
+| `mac-update` | the same run from a terminal, plus what needs Touch ID: casks with an installer, apps another account owns, the App Store (`mas`) |
+| `mac-update install` / `uninstall` | set the schedule up / take it down |
+| `mac-update drill` | sends the bot a report of a failed run, to see what it shows; `mac-update resend` puts the real one back |
 
-Всё, что живёт вне репозитория. Без этого списка проект не удалить полностью: код исчезнет, а боты, ключи и серверы останутся.
+## What a run does
 
-| Ресурс | Где | Как удалить |
+launchd calls `mac-update --scheduled` every hour at :07 and on wake. The script does one full run a day — up to three tries while a step keeps failing — and leaves at once on every other call. On battery below 30 % it waits for the charger.
+
+| What | Who updates it | Without the owner |
 |---|---|---|
-| Telegram-бот @… | @BotFather | `/deletebot` |
-| API-ключ … | кабинет сервиса | отозвать ключ |
-| Проект Cloudflare Pages / Worker … | dash.cloudflare.com | Settings → Delete |
-| Сервис Railway … | railway.com | Settings → Delete service |
-| Сервер / systemd-юнит … | VPS … | `systemctl disable --now …`, удалить файлы |
-| DNS-запись … | Cloudflare DNS | удалить запись |
-| Check в healthchecks.io … | healthchecks.io | удалить check |
+| Homebrew formulae and whatever else `~/.config/topgrade.toml` lists | `topgrade` | yes |
+| Homebrew casks that do not update themselves | `brew upgrade --cask`, skipping an app that is open (next day) | yes |
+| Apps installed by hand that Homebrew also has | taken under Homebrew as they stand (`brew install --cask --adopt`: the app on disk is not touched). The cask is found by the app's name and must name the app's bundle id; App Store and Setapp apps and casks with an installer are left alone; a miss is looked at again in 7 days | yes |
+| Casks with a `.pkg` installer, and apps owned by another account (root, a user deleted long ago) | `mac-update` in a terminal — replacing them needs Touch ID | no: reported as waiting, brought up after 7 days |
+| Apps with their own updater | the app; silent updates are switched on in every app that carries Sparkle and has no choice made | yes, on the app's next restart |
+| App Store apps | the App Store; `mas` needs root, so it runs only from a terminal | yes |
+| macOS updates that need no restart | `softwareupdate --install` | yes |
+| macOS updates that restart the Mac | macOS itself, at night on power | yes, when the Mac sleeps on power; brought up after 14 days |
 
-## Как удалить проект полностью
+A scheduled run sets `HOMEBREW_NO_SUDO`: Homebrew falls back to `sudo` when it cannot change an app, and unattended that is a password dialog.
 
-1. Пройти таблицу выше и удалить каждый ресурс.
-2. Отозвать все ключи и токены из `.env`.
-3. Удалить репозиторий на GitHub и локальную копию в `~`.
-4. Убрать проект из `~/PROJECTS.md` и запустить `projects-map --update ~/PROJECTS.md`.
+## Report to TofsDevOps
+
+Optional. Create a heartbeat job in the bot (rhythm «раз в сутки») and put its address into `~/.config/mac-update/tofs-heartbeat-url`, mode 600. The address is a secret: it never goes into a repository. Every run posts three lines — packages, casks, macOS. A clean run marks the job alive; a run with a failed step, or with something that has waited for the owner past its limit, reports without the mark. The bot calls a job silent 25 % past its rhythm, so a Mac that stays off for more than 30 hours gets one note. Only an address of the TofsDevOps deployment is ever requested; no file — no report.
+
+## Checks
+
+```bash
+zsh -n bin/mac-update
+```
+
+```bash
+zsh tests/smoke.zsh
+```
+
+The smoke test runs the script in a throwaway home against stand-ins for `brew`, `topgrade`, `softwareupdate` and `curl`; it needs macOS, so CI (Linux) runs only the syntax check and the secret scan.
+
+## What it creates outside the repo
+
+| What | Where | How to remove |
+|---|---|---|
+| The script | each Mac, `~/.local/bin/mac-update` | `mac-update uninstall` |
+| The LaunchAgent `tech.morgunov.mac-update` | each Mac, `~/Library/LaunchAgents/` and launchd | `mac-update uninstall` |
+| Logs and state | each Mac, `~/Library/Logs/mac-update/`, `~/.local/state/mac-update/` | delete both folders |
+| The starter `~/.config/topgrade.toml`, when there was none | each Mac | delete the file |
+| The heartbeat job and its address (a secret), when the report is on | the TofsDevOps bot; `~/.config/mac-update/tofs-heartbeat-url` | delete the job in the bot and the file |
+| Homebrew's record of the apps it took over | each Mac, `/opt/homebrew/Caskroom/` | `brew uninstall --cask NAME` removes the app too; nothing to do if the apps stay |
+
+## Removing the project
+
+1. `mac-update uninstall` on every Mac, then delete the folders and the job from the table above.
+2. Delete the repository on GitHub and `~/mac-update`.
+3. Remove the project from `~/PROJECTS.md` and `~/CLAUDE.md`, drop its entry from `land` in claude-kit, run `projects-map --update ~/PROJECTS.md`.

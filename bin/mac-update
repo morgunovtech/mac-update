@@ -1,0 +1,510 @@
+#!/bin/zsh
+# mac-update — this Mac updates itself once a day with nobody at the keyboard.
+#
+#   mac-update --scheduled   what launchd calls every hour: one full run a day, up to three
+#                            tries when a step failed; asks nothing and opens no dialog
+#   mac-update               the same run from a terminal, plus what needs Touch ID:
+#                            casks installed from a .pkg and the App Store (mas)
+#   mac-update status        the last run and what is waiting
+#   mac-update install       from a checkout of the repository: copies this script to
+#                            ~/.local/bin, writes the LaunchAgent and loads it; run again
+#                            after a change. A scheduled run pulls that checkout itself
+#   mac-update uninstall     stops the schedule and removes the script and the LaunchAgent
+#   mac-update drill         sends the bot a report of a failed run, to see what it says
+#   mac-update resend        sends the last real report again (ends a drill)
+#
+# A run: topgrade (Homebrew formulae, uv, Claude Code, gh extensions and the rest of
+# ~/.config/topgrade.toml) → Homebrew casks → apps installed by hand that Homebrew also has
+# are taken under it as they stand → macOS updates that need no restart → silent
+# self-update switched on in every app that carries Sparkle. Nothing here calls sudo
+# unattended: a cask installed from a .pkg waits for `mac-update` in a terminal, and a macOS
+# update that restarts the Mac is left to macOS, which installs it at night on power.
+#
+# The result goes to the log (~/Library/Logs/mac-update/), to `mac-update status` and, when
+# ~/.config/mac-update/tofs-heartbeat-url holds a TofsDevOps heartbeat address, to the bot:
+# a clean run marks the job alive; a run with a failed step, or with something that has
+# waited for the owner too long, reports without the mark, so the bot brings it up.
+
+emulate -L zsh
+setopt pipe_fail
+
+export PATH="${MAC_UPDATE_TEST_BIN:+$MAC_UPDATE_TEST_BIN:}$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+export LANG=en_US.UTF-8
+export HOMEBREW_NO_ASK=1 HOMEBREW_NO_ENV_HINTS=1
+export HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1  # an app that updates itself is left to itself
+export HOMEBREW_NO_UPGRADE_QUIT_CASKS=1          # brew never quits an app the owner has open
+export TOPGRADE_SKIP_BRKC_NOTIFY=true            # a new major topgrade must not stop to be read
+
+LABEL=tech.morgunov.mac-update
+PLIST=$HOME/Library/LaunchAgents/$LABEL.plist
+BIN=$HOME/.local/bin/mac-update   # launchd runs this copy, never the checkout
+SELF=${0:A}
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/mac-update
+LOGS=$HOME/Library/Logs/mac-update
+URL_FILE=$HOME/.config/mac-update/tofs-heartbeat-url
+# Only a heartbeat address of the TofsDevOps deployment is ever requested: the file picks the
+# job and its token, never where the report goes.
+URL_RE='^https://devops-bot-production\.up\.railway\.app/api/heartbeat/[A-Za-z0-9_-]{1,128}/[A-Za-z0-9._-]{1,64}$'
+MAX_TRIES=3            # full runs a day while a step keeps failing
+TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
+TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
+RESTART_DAYS=14        # so is a macOS update waiting for a restart
+ADOPT_LIMIT=1200       # seconds for Homebrew to fetch one app it takes over
+ADOPT_RETRY_DAYS=7     # an app Homebrew could not take over is looked at again this often
+
+scheduled=0
+case ${1:-} in
+  --scheduled) scheduled=1 ;;
+  status|install|uninstall|drill|resend|'') ;;
+  *) print -u2 "usage: mac-update [--scheduled | status | install | uninstall | drill | resend]"; exit 2 ;;
+esac
+
+show_status() {
+  if [[ -r $STATE/last ]]; then cat $STATE/last; else print "mac-update has not run yet"; fi
+  if launchctl print gui/$UID/$LABEL >/dev/null 2>&1; then
+    print "schedule: on (launchd checks every hour, one full run a day)"
+  else
+    print "schedule: OFF — run `mac-update install` from a checkout of the repository"
+  fi
+  if [[ -e $URL_FILE ]]; then print "TofsDevOps report: on"; else print "TofsDevOps report: off (no $URL_FILE)"; fi
+}
+[[ ${1:-} == status ]] && { show_status; exit 0 }
+
+post() {  # $1 — a report file; REPLY says what became of it
+  local url perms code
+  [[ -e $URL_FILE ]] || { REPLY="off (no $URL_FILE)"; return 1 }
+  perms=$(stat -f '%Lp %u' $URL_FILE)
+  [[ $perms == "600 $UID" ]] || { REPLY="$URL_FILE must be yours with mode 600 — not sent"; return 1 }
+  url=$(<$URL_FILE)
+  url=${url//[[:space:]]/}
+  [[ $url =~ $URL_RE ]] || { REPLY="the file must hold one TofsDevOps heartbeat URL — not sent"; return 1 }
+  # The address goes in through stdin, not the command line, where `ps` would show its token.
+  code=$(print -r -- "url = \"$url\"" | curl -sS -K - -m 20 --retry 2 --proto '=https' --max-redirs 0 \
+    -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    --data-binary @$1 2>/dev/null)
+  if [[ $code == 2* ]]; then REPLY=sent; else REPLY="not sent (HTTP ${code:-none})"; return 1; fi
+}
+
+install() {
+  local repo=${SELF:h:h} new
+  mkdir -p ${BIN:h} ${PLIST:h} $STATE $LOGS $HOME/.config/mac-update
+  if [[ $SELF != $BIN ]]; then
+    cp $SELF $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN || { print -u2 "could not write $BIN"; exit 1 }
+    print "script: $BIN"
+    # A scheduled run pulls this checkout and takes a newer script from it.
+    [[ -e $repo/.git ]] && print -r -- $repo > $STATE/source
+  fi
+  if [[ ! -e $HOME/.config/topgrade.toml && -r $repo/share/topgrade.toml ]]; then
+    cp $repo/share/topgrade.toml $HOME/.config/topgrade.toml && print "topgrade: starter config written to ~/.config/topgrade.toml"
+  fi
+  new=$(mktemp) || exit 1
+  cat > $new <<PLIST_END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$BIN</string>
+		<string>--scheduled</string>
+	</array>
+	<!-- Every hour at :07. A firing missed in sleep runs once on wake, so a Mac that is
+	     opened for ten minutes a day still gets its run; the script itself does one full
+	     run a day and leaves at once on the other calls. -->
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Minute</key>
+		<integer>7</integer>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>$LOGS/launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>$LOGS/launchd.log</string>
+</dict>
+</plist>
+PLIST_END
+  if cmp -s $new $PLIST && launchctl print gui/$UID/$LABEL >/dev/null 2>&1; then
+    rm -f $new   # nothing changed: the loaded job stays as it is
+  else
+    mv -f $new $PLIST && chmod 644 $PLIST
+    launchctl bootout gui/$UID/$LABEL 2>/dev/null
+    launchctl bootstrap gui/$UID $PLIST || { print -u2 "launchd did not take $PLIST"; exit 1 }
+    print "LaunchAgent: $PLIST, loaded"
+  fi
+  show_status
+}
+
+uninstall() {
+  launchctl bootout gui/$UID/$LABEL 2>/dev/null
+  rm -f $PLIST $BIN $STATE/source
+  print "Schedule off; $PLIST and $BIN removed."
+  print "Left in place: the logs ($LOGS), the state ($STATE) and ~/.config/mac-update."
+}
+
+drill() {  # what the bot shows and says when a run fails — without failing one
+  mkdir -p $STATE
+  jq -n '{title: "💻 Обновления Mac", heartbeat: false, items: [{name: "Учебная тревога", level: "warning",
+    text: "так выглядит сбой прогона · настоящий отчёт вернёт mac-update resend"}]}' > $STATE/drill.json
+  post $STATE/drill.json
+  print "drill report: $REPLY"
+}
+
+resend() {
+  [[ -r $STATE/report.json ]] || { print "no report yet: mac-update has not finished a run"; exit 1 }
+  post $STATE/report.json
+  print "last report: $REPLY"
+}
+
+case ${1:-} in
+  install|uninstall|drill|resend) $1; exit ;;
+esac
+
+today=$(date +%F)
+day= tries=0 clean=0
+[[ -r $STATE/day ]] && read -r day tries clean < $STATE/day
+[[ $day == $today ]] || { tries=0; clean=0 }
+
+online() {  # right after a wake the network takes a few seconds
+  local n
+  for n in 1 2 3; do
+    curl -fsS -m 10 -o /dev/null -I https://formulae.brew.sh/ 2>/dev/null && return 0
+    sleep 10
+  done
+  return 1
+}
+
+battery_ok() {  # on battery below 30 % the run waits for the charger
+  local b pct
+  b=$(pmset -g batt 2>/dev/null)
+  [[ $b == *discharging* ]] || return 0
+  pct=$(print -r -- $b | grep -Eo '[0-9]+%' | head -1 | tr -d '%')
+  (( ${pct:-100} >= 30 ))
+}
+
+if (( scheduled )); then
+  (( clean )) && exit 0
+  (( tries >= MAX_TRIES )) && exit 0
+  battery_ok || exit 0
+  online || exit 0
+fi
+
+mkdir -p $STATE/since $STATE/adopt $LOGS
+if ! mkdir $STATE/lock 2>/dev/null; then
+  pid=$(cat $STATE/lock/pid 2>/dev/null)
+  if [[ -n $pid ]] && kill -0 $pid 2>/dev/null; then
+    (( scheduled )) || print "mac-update is already running (pid $pid)"
+    exit 0
+  fi
+  rm -rf $STATE/lock
+  mkdir $STATE/lock || exit 1
+fi
+print $$ > $STATE/lock/pid
+trap 'rm -rf $STATE/lock' EXIT
+trap 'exit 130' INT TERM
+
+log=$LOGS/$today.log
+find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
+
+typeset -a failures need_touch open_apps os_waiting upgraded adopted
+ok_steps=0
+
+log() {
+  print -r -- "$(date '+%H:%M:%S') $*" >> $log
+  (( scheduled )) || print -r -- "── $*"
+}
+
+run() {  # a command with its output in the log, and on the terminal when there is one
+  local rc
+  if (( scheduled )); then
+    "$@" </dev/null >> $log 2>&1
+  else
+    "$@" 2>&1 | tee -a $log
+    rc=$pipestatus[1]
+    return $rc
+  fi
+}
+
+days_since() {  # $1 — a key; the days since it was first seen waiting
+  local f=$STATE/since/$1 first
+  [[ -r $f ]] || print $today > $f
+  first=$(<$f)
+  print $(( ($(date -j -f %F $today +%s) - $(date -j -f %F $first +%s)) / 86400 ))
+}
+
+self_update() {  # the checkout this copy was installed from: pull it, take a newer script
+  local repo
+  [[ -r $STATE/source ]] || return 0
+  repo=$(<$STATE/source)
+  [[ -e $repo/.git && -r $repo/bin/mac-update ]] || return 0
+  # A checkout somebody is working in (a branch, uncommitted edits) is left alone.
+  [[ $(git -C $repo branch --show-current 2>/dev/null) == main ]] || { log "self-update: $repo is not on main — skipped"; return }
+  [[ -z $(git -C $repo status --porcelain 2>/dev/null) ]] || { log "self-update: $repo has uncommitted changes — skipped"; return }
+  timeout 60 git -C $repo pull -q --ff-only >> $log 2>&1 || log "self-update: git pull failed — this copy stays"
+  cmp -s $repo/bin/mac-update $BIN && return 0
+  zsh -n $repo/bin/mac-update 2>> $log || { log "self-update: the new script does not parse — this copy stays"; return }
+  cp $repo/bin/mac-update $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN \
+    && log "self-update: new script installed, in effect from the next run"
+}
+
+step_topgrade() {
+  local out=$STATE/topgrade.out rc check text line
+  if ! command -v topgrade >/dev/null; then
+    failures+=("topgrade не установлен"); return
+  fi
+  # A config topgrade cannot read makes it fall back to its defaults — sudo, the App Store,
+  # every step — without failing. Refuse to run on that.
+  check=$(topgrade --dry-run --only tldr </dev/null 2>&1)
+  if [[ $check == *'Failed to deserialize'* ]]; then
+    print -r -- $check >> $log
+    failures+=("topgrade не читает ~/.config/topgrade.toml — прогон отменён"); return
+  fi
+  if (( scheduled )); then
+    timeout -k 30 $TOPGRADE_LIMIT topgrade --no-ask-retry </dev/null > $out 2>&1
+    rc=$?
+  else
+    topgrade --no-ask-retry 2>&1 | tee $out
+    rc=$pipestatus[1]
+  fi
+  text=$(sed $'s/\e\\[[0-9;]*[A-Za-z]//g' $out)
+  print -r -- $text >> $log
+  if (( rc == 124 )); then
+    failures+=("topgrade не уложился в $(( TOPGRADE_LIMIT / 60 )) мин"); return
+  fi
+  if [[ $text != *' - Summary '* ]]; then
+    failures+=("topgrade остановился до итога (код $rc)"); return
+  fi
+  for line in ${(f)${text##* - Summary }}; do
+    case $line in
+      *': OK'*) (( ok_steps++ )) ;;
+      *': FAILED'*) failures+=("${line%%: FAILED*}") ;;
+    esac
+  done
+  (( rc == 0 || $#failures )) || failures+=("topgrade завершился с кодом $rc")
+}
+
+step_casks() {
+  local json info token root apps app running
+  local -a names todo
+  json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
+  names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
+  (( $#names )) || { log "casks: all current"; return }
+  info=$(brew info --cask --json=v2 $names 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
+  while IFS=$'\t' read -r token root apps; do
+    if (( scheduled )); then
+      # A .pkg installer calls sudo, and so does replacing an app that another account owns
+      # (root, a user deleted long ago); sudo here means a Touch ID dialog in the owner's face.
+      for app in ${(s:|:)apps}; do
+        [[ -e /Applications/$app && ! -O /Applications/$app ]] && root=true
+      done
+      [[ $root == true ]] && { need_touch+=($token); continue }
+      running=0
+      for app in ${(s:|:)apps}; do
+        pgrep -qf "/$app/Contents/MacOS/" && running=1
+      done
+      (( running )) && { open_apps+=($token); continue }
+    fi
+    todo+=($token)
+  done < <(jq -r '.casks[] | [
+      .token,
+      (any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) | tostring),
+      ([.artifacts[] | select(type == "object" and has("app")) | .app[]
+        | if type == "string" then . else (.target // empty) end | split("/") | last] | join("|"))
+    ] | @tsv' <<< $info)
+  (( $#todo )) || return 0
+  log "casks: upgrading $todo"
+  if run brew upgrade --cask $todo; then upgraded+=($todo); else failures+=("Homebrew, приложения: ${(j:, :)todo}"); fi
+}
+
+# Homebrew falls back to sudo when macOS refuses it a change to an app; unattended that is a
+# password dialog in the owner's face, so a scheduled run forbids it and the step just fails.
+(( scheduled )) && export HOMEBREW_NO_SUDO=1
+
+step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew takes it over as it stands
+  # `brew install --adopt` leaves the app on disk untouched and only records it, so from then on
+  # an app that does not update itself is updated by step_casks. A cask is chosen by the app's
+  # name and proved by its bundle id: «Transfer» of Elektron is not the cask `transfer`.
+  # $STATE/adopt/<cask> holds the day an app was last looked at and not taken over.
+  local names=${HOMEBREW_CACHE:-$HOME/Library/Caches/Homebrew}/api/cask_names.txt
+  local installed owned have info app name id token verdict f
+  local -A where ids
+  [[ -r $names ]] || { log "adopt: no cask list at $names — skipped"; return }
+  installed=$(brew info --cask --json=v2 --installed 2>> $log) || { log "adopt: no list of installed casks — skipped"; return }
+  have=$(jq -r '.casks[].token' <<< $installed)
+  owned=$(jq -r '.casks[].artifacts[] | select(type == "object" and has("app"))
+    | (.app[] | if type == "string" then . else (.target // empty) end), (.target // empty)
+    | split("/") | last' <<< $installed)
+  for app in /Applications/*.app(N) $HOME/Applications/*.app(N); do
+    name=${app:t}
+    grep -qxF -- $name <<< $owned && continue
+    [[ -d $app/Contents/_MASReceipt ]] && continue   # the App Store updates its own
+    id=$(defaults read $app/Contents/Info CFBundleIdentifier 2>/dev/null) || continue
+    [[ $id == com.apple.* ]] && continue
+    token=${${(L)${name:r}}// /-}
+    grep -qxF -- $token $names || continue
+    grep -qxF -- $token <<< $have && continue
+    f=$STATE/adopt/$token
+    if [[ -r $f ]] && (( ($(date -j -f %F $today +%s) - $(date -j -f %F $(<$f) +%s)) / 86400 < ADOPT_RETRY_DAYS )); then continue; fi
+    where[$token]=$app
+    ids[$token]=$id
+  done
+  (( $#where )) || { log "adopt: nothing new outside Homebrew that it has"; return }
+  info=$(brew info --cask --json=v2 ${(k)where} 2>> $log) || { log "adopt: no cask details — skipped"; return }
+  for token in ${(ko)where}; do
+    app=$where[$token]
+    verdict=$(jq -r --arg t $token --arg n ${app:t} --arg id $ids[$token] '.casks[] | select(.token == $t)
+      | if any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) then "installer"
+        elif ([.artifacts[] | select(type == "object" and has("app"))
+               | (.app[] | if type == "string" then . else (.target // empty) end), (.target // empty)
+               | split("/") | last] | index($n)) == null then "another app"
+        elif (tojson | contains($id)) then "same"
+        else "bundle id not in the cask" end' <<< $info)
+    if [[ $verdict != same ]]; then
+      print $today > $STATE/adopt/$token
+      log "adopt: ${app:t} left alone — cask $token: ${verdict:-no details}"
+      continue
+    fi
+    log "adopt: ${app:t} → cask $token"
+    if run timeout -k 30 $ADOPT_LIMIT brew install --cask --adopt $token; then
+      adopted+=($token)
+    else
+      print $today > $STATE/adopt/$token
+      log "adopt: $token not taken over — next try in $ADOPT_RETRY_DAYS days"
+    fi
+  done
+}
+
+step_app_store() {  # mas needs root, so only from a terminal; unattended the App Store updates its apps itself
+  (( scheduled )) && return 0
+  command -v mas >/dev/null || return 0
+  [[ -n $(mas outdated --accurate 2>/dev/null) ]] || { log "app store: all current"; return }
+  log "app store: upgrading"
+  run sudo mas upgrade --accurate || failures+=("App Store (mas)")
+}
+
+step_system() {
+  local list line label= title
+  list=$(softwareupdate --list 2>&1) || { failures+=("macOS: softwareupdate не ответил"); return }
+  print -r -- $list >> $log
+  for line in ${(f)list}; do
+    if [[ $line == '* Label: '* ]]; then
+      label=${line#\* Label: }
+    elif [[ $line == *Title:* && -n $label ]]; then
+      if [[ $line == *'Action: restart'* ]]; then
+        title=${${line#*Title: }%%,*}
+        os_waiting+=($title)
+      else
+        log "system: installing $label"
+        run softwareupdate --install $label || failures+=("macOS: не встало «$label»")
+      fi
+      label=
+    fi
+  done
+}
+
+step_sparkle() {  # an app with Sparkle asks before it updates unless told to do it silently
+  # Each app is looked at once: launchd may not read a sandboxed app's settings, and an app
+  # whose owner later says no must not be switched back on.
+  local app id seen=$STATE/sparkle-seen
+  touch $seen
+  for app in /Applications/*.app(N) /Applications/Setapp/*.app(N) $HOME/Applications/*.app(N); do
+    [[ -d $app/Contents/Frameworks/Sparkle.framework ]] || continue
+    id=$(defaults read $app/Contents/Info CFBundleIdentifier 2>/dev/null) || continue
+    grep -qxF -- $id $seen && continue
+    print -r -- $id >> $seen
+    defaults read $id SUAutomaticallyUpdate >/dev/null 2>&1 && continue  # the owner's or the app's own choice stays
+    defaults write $id SUAutomaticallyUpdate -bool true 2>/dev/null || continue
+    defaults read $id SUEnableAutomaticChecks >/dev/null 2>&1 || defaults write $id SUEnableAutomaticChecks -bool true 2>/dev/null
+    log "sparkle: silent updates switched on for ${app:t:r}"
+  done
+}
+
+item() {  # name level text → one line of the report
+  items=$(jq -c --arg n $1 --arg l $2 --arg t "${3[1,120]}" '. + [{name: $n, level: $l, text: $t}]' <<< $items)
+}
+
+report() {
+  local mark=$1
+  jq -n --argjson items $items --argjson mark $mark \
+    '{title: "💻 Обновления Mac", items: $items, heartbeat: $mark}' > $STATE/report.json
+  [[ -e $URL_FILE ]] || return 0
+  post $STATE/report.json
+  log "report: $REPLY"
+}
+
+finish() {
+  local mark=true d os text
+  (( tries++ ))
+  clean=1
+  (( $#failures )) && clean=0
+  print "$today $tries $clean" > $STATE/day
+  (( clean )) && print $today > $STATE/last-clean
+  items='[]'
+
+  if (( clean )); then
+    item "Пакеты и инструменты" ok "без ошибок, шагов topgrade: $ok_steps"
+  else
+    item "Пакеты и инструменты" warning "сбой: ${(j:; :)failures} · mac-update status"
+    mark=false
+  fi
+
+  if (( $#need_touch )); then
+    d=$(days_since touch)
+    text="ждут Touch ID $d дн.: ${(j:, :)need_touch} — mac-update в терминале"
+    if (( d >= TOUCH_DAYS )); then item "Приложения Homebrew" warning $text; mark=false; else item "Приложения Homebrew" ok $text; fi
+  else
+    rm -f $STATE/since/touch
+    if (( $#open_apps )); then
+      item "Приложения Homebrew" ok "обновятся, когда закроешь: ${(j:, :)open_apps}"
+    else
+      item "Приложения Homebrew" ok "актуальны${adopted:+ · взято под учёт: ${(j:, :)adopted}}"
+    fi
+  fi
+
+  os=$(sw_vers -productVersion)
+  if (( $#os_waiting )); then
+    d=$(days_since restart)
+    text="${(j:, :)os_waiting} ждёт перезагрузки $d дн."
+    if (( d >= RESTART_DAYS )); then
+      item "macOS $os" warning "$text: Системные настройки → Обновление ПО"; mark=false
+    else
+      item "macOS $os" ok "$text — встанет сама ночью на зарядке"
+    fi
+  else
+    rm -f $STATE/since/restart
+    item "macOS $os" ok "обновлений нет"
+  fi
+
+  {
+    print "last run: $(date '+%F %H:%M'), $( (( scheduled )) && print scheduled || print 'from a terminal' ), try $tries of $MAX_TRIES today"
+    if (( clean )); then print "result: clean — topgrade steps OK: $ok_steps${upgraded:+, casks upgraded: $upgraded}"
+    else print "result: FAILED — ${(j:; :)failures}"; fi
+    (( $#need_touch )) && print "waiting for Touch ID (run mac-update in a terminal): $need_touch"
+    (( $#open_apps )) && print "waiting for the app to be closed: $open_apps"
+    (( $#adopted )) && print "taken under Homebrew: $adopted"
+    (( $#os_waiting )) && print "waiting for a restart (macOS installs it at night on power): $os_waiting"
+    print "last clean run: $(cat $STATE/last-clean 2>/dev/null || print never)"
+    print "log: $log"
+  } > $STATE/last
+
+  report $mark
+  (( scheduled )) || { print; cat $STATE/last }
+}
+
+log "run starts ($( (( scheduled )) && print scheduled || print terminal ), try $(( tries + 1 )))"
+(( scheduled )) && self_update
+step_topgrade
+step_casks
+step_adopt
+step_app_store
+step_system
+step_sparkle
+finish
+(( clean ))
