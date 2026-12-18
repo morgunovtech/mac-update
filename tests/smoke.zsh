@@ -7,7 +7,7 @@ emulate -L zsh
 setopt pipe_fail
 
 here=${0:A:h}
-script=$here/../bin/mac-update
+script=${here:h}/bin/mac-update
 work=$(mktemp -d) || exit 1
 trap 'command rm -rf -- "$work"' EXIT
 stubs=$work/stubs
@@ -101,7 +101,7 @@ check "install copies the script" cmp -s $script $h/.local/bin/mac-update
 check "install writes a valid LaunchAgent that runs that copy" zsh -c "plutil -lint $h/Library/LaunchAgents/tech.morgunov.mac-update.plist && grep -q '<string>$h/.local/bin/mac-update</string>' $h/Library/LaunchAgents/tech.morgunov.mac-update.plist"
 check "install loads it" grep -q "^bootstrap " $h/log/launchctl
 check "install remembers the checkout" test "$(<$h/.local/state/mac-update/source)" = "${script:h:h}"
-check "install writes the starter topgrade config" cmp -s $here/../share/topgrade.toml $h/.config/topgrade.toml
+check "install writes the starter topgrade config" cmp -s ${here:h}/share/topgrade.toml $h/.config/topgrade.toml
 n=$(grep -c "^bootstrap " $h/log/launchctl)
 print "# mine" > $h/.config/topgrade.toml
 run_in $h install >/dev/null
