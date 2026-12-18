@@ -1,0 +1,14 @@
+# The casks mac-update-helper installs for, and the Apple Team ID each one's installer must be
+# signed with (its «Developer ID Installer» certificate). One cask a line: cask TEAMID.
+# `sudo bin/mac-update-helper install` copies this file to where only root can change it; a
+# change here does nothing until that command is run again.
+#
+# The IDs were read on 2026-12-18 from the installers themselves, the ones Homebrew had
+# downloaded and kept in its Caskroom: `pkgutil --check-signature <file>.pkg`.
+# To add a cask, read its ID the same way — not from memory and not from the installed app.
+
+garmin-express  72ES32VZUA   # Garmin International
+amneziavpn      X7UJ388FXK   # Privacy Technologies OU
+engine-dj       XV2563R65Q   # inMusic LLC
+tailscale-app   W5364U7YZB   # Tailscale Inc.
+zoom            BJ4HAAB9B3   # Zoom Communications, Inc.
