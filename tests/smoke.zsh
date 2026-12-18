@@ -56,7 +56,7 @@ chmod 600 $h/.config/mac-update/tofs-heartbeat-url
 run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
 check "clean run exits 0" test $rc -eq 0
-check "clean run marks the day" test "$(<$s/day)" = "$today 1 1"
+check "clean run marks the day" test "$(cat $s/day)" = "$today 1 1"
 check "clean report: alive, three lines, all ok" jq -e '.heartbeat == true and (.items | length == 3) and all(.items[]; .level == "ok")' $s/report.json
 check "the address reaches curl on stdin, not in its arguments" zsh -c "grep -q TESTTOKEN $h/log/curl-stdin && ! grep -q TESTTOKEN $h/log/curl"
 check "the log says the report was sent" grep -q "report: sent" $h/Library/Logs/mac-update/$today.log
@@ -71,7 +71,7 @@ h=$work/failed; mkdir -p $h
 STUB_TOPGRADE_FAIL=1 run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
 check "failed run exits non-zero" test $rc -ne 0
-check "failed run leaves the day open" test "$(<$s/day)" = "$today 1 0"
+check "failed run leaves the day open" test "$(cat $s/day)" = "$today 1 0"
 check "failed report: no mark, a warning naming the step" jq -e '.heartbeat == false and .items[0].level == "warning" and (.items[0].text | contains("uv"))' $s/report.json
 check "no address file — nothing is sent" test ! -e $h/log/curl-stdin
 
@@ -100,13 +100,13 @@ run_in $h install >/dev/null
 check "install copies the script" cmp -s $script $h/.local/bin/mac-update
 check "install writes a valid LaunchAgent that runs that copy" zsh -c "plutil -lint $h/Library/LaunchAgents/tech.morgunov.mac-update.plist && grep -q '<string>$h/.local/bin/mac-update</string>' $h/Library/LaunchAgents/tech.morgunov.mac-update.plist"
 check "install loads it" grep -q "^bootstrap " $h/log/launchctl
-check "install remembers the checkout" test "$(<$h/.local/state/mac-update/source)" = "${script:h:h}"
+check "install remembers the checkout" test "$(cat $h/.local/state/mac-update/source)" = "${script:h:h}"
 check "install writes the starter topgrade config" cmp -s ${here:h}/share/topgrade.toml $h/.config/topgrade.toml
 n=$(grep -c "^bootstrap " $h/log/launchctl)
 print "# mine" > $h/.config/topgrade.toml
 run_in $h install >/dev/null
 check "a second install does not reload an unchanged job" test "$(grep -c '^bootstrap ' $h/log/launchctl)" -eq "$n"
-check "a second install keeps an existing topgrade config" test "$(<$h/.config/topgrade.toml)" = "# mine"
+check "a second install keeps an existing topgrade config" test "$(cat $h/.config/topgrade.toml)" = "# mine"
 run_in $h uninstall >/dev/null
 check "uninstall removes the script and the LaunchAgent" zsh -c "[[ ! -e $h/.local/bin/mac-update && ! -e $h/Library/LaunchAgents/tech.morgunov.mac-update.plist ]]"
 
