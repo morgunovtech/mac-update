@@ -610,7 +610,9 @@ check "wired: a cask that installs more than its one .pkg is not the helper's �
 # Homebrew's record does not follow (here: it does not go by the folders' names). The folders go
 # back as they were, the run says so, and the installer is not run a second time for that
 # version: later runs only try the record again, and status lists the cask until it follows.
-t=$work/wired-stale; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
+# (The stand-in installer changes the apps of the home the listener serves, so that home's are used.)
+t=$work/wired-stale; mkdir -p $t/log; cp -R $h/fix $t/; ln -s $h/Applications $t/Applications
+print 5.0 > $h/Applications/Amnezia.app/Contents/CFBundleShortVersionString
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
 command rm -rf $t/fix/Caskroom/amneziavpn; ( h=$t; cask amneziavpn 5.0 )
 n=$(grep -c 'amneziavpn.pkg' $h/log/installer)
@@ -681,6 +683,14 @@ package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-13 09:00:
 command rm -f $t/.local/state/mac-update/helper/amneziavpn.failed; print "$today 0 0" > $t/.local/state/mac-update/day
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an installer after which the app is gone is a failed step, and nothing is recorded" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, amneziavpn: установщик отработал, а приложения «Amnezia.app» после него нет' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/amneziavpn/5.0 && ! -e $t/.local/state/mac-update/helper/amneziavpn ]]"
+# An app that is at the cask's version already — the answer to an earlier install was lost, say —
+# is sent nothing: Homebrew's record is set right, and nothing is reported as upgraded.
+app $t "Amnezia" org.amnezia.app 5.1 5
+print ': nothing' > $t/fix/on-install
+command rm -f $t/.local/state/mac-update/helper/amneziavpn.failed; print "$today 0 0" > $t/.local/state/mac-update/day
+n=$(grep -c 'amneziavpn.pkg' $t/log/installer)
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "wired: an app already at the cask's version is sent nothing, and Homebrew's record is set right" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $t/log/installer) == $n ]] && [[ -d $t/fix/Caskroom/amneziavpn/5.1 && ! -e $t/fix/Caskroom/amneziavpn/5.0 ]] && ! grep -q '^installed by the root helper' $t/.local/state/mac-update/last"
 kill $listener 2>/dev/null; wait $listener 2>/dev/null; listener=
 # Without the helper — no socket — the same casks are handled as before it existed.
 t=$work/unwired; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/

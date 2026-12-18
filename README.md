@@ -21,7 +21,7 @@ gh repo clone morgunovtech/mac-update ~/mac-update
 | `mac-update status` | the last run and what is waiting; whether the root helper is installed and what it did last |
 | `mac-update` | the same run from a terminal, plus what needs Touch ID: casks with an installer — an app that updates itself and has fallen behind included — apps another account owns, the App Store (`mas`) |
 | `mac-update install` / `uninstall` | set the schedule up / take it down |
-| `sudo ~/mac-update/bin/mac-update-helper install` / `uninstall` | set the [root helper](#the-root-helper) up / take it down — the owner's own step, in his terminal |
+| `sudo ~/mac-update/bin/mac-update-helper install` / `sudo ~/mac-update/bin/mac-update-helper uninstall` | set the [root helper](#the-root-helper) up / take it down — the owner's own step, in his terminal |
 | `mac-update drill` | sends the bot a report of a failed run, to see what it shows; `mac-update resend` puts the real one back |
 
 ## What a run does
