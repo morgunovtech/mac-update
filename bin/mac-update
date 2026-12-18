@@ -4,7 +4,8 @@
 #   mac-update --scheduled   what launchd calls every hour: one full run a day, up to three
 #                            tries when a step failed; asks nothing and opens no dialog
 #   mac-update               the same run from a terminal, plus what needs Touch ID:
-#                            casks installed from a .pkg and the App Store (mas)
+#                            casks installed from a .pkg — an app that updates itself and has
+#                            fallen behind included — and the App Store (mas)
 #   mac-update status        the last run and what is waiting
 #   mac-update install       from a checkout of the repository: copies this script to
 #                            ~/.local/bin, writes the LaunchAgent and loads it; run again
@@ -18,8 +19,9 @@
 # version on disk is behind and the app is closed → apps installed by hand that Homebrew
 # also has are taken under it as they stand → macOS updates that need no restart → silent
 # self-update switched on in every app that carries Sparkle. Nothing here calls sudo
-# unattended: a cask installed from a .pkg waits for `mac-update` in a terminal, and a macOS
-# update that restarts the Mac is left to macOS, which installs it at night on power.
+# unattended: a cask installed from a .pkg waits for `mac-update` in a terminal (one whose app
+# updates itself is given a few days to do so first), and a macOS update that restarts the Mac
+# is left to macOS, which installs it at night on power.
 #
 # The result goes to the log (~/Library/Logs/mac-update/), to `mac-update status` and, when
 # ~/.config/mac-update/tofs-heartbeat-url holds a TofsDevOps heartbeat address, to the bot:
@@ -51,6 +53,7 @@ URL_RE='^https://devops-bot-production\.up\.railway\.app/api/heartbeat/[A-Za-z0-
 MAX_TRIES=3            # full runs a day while a step keeps failing
 TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
 TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
+LAG_DAYS=5             # an app from an installer gets this long to update itself, then it is too
 RESTART_DAYS=14        # so is a macOS update waiting for a restart
 ADOPT_LIMIT=1200       # seconds for Homebrew to fetch one app it takes over
 ADOPT_RETRY_DAYS=7     # an app Homebrew could not take over is looked at again this often
@@ -216,7 +219,8 @@ trap 'exit 130' INT TERM
 log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
-typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left left_alone
+typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
+typeset -A lag_days    # a cask in `lagging` → the days it has been behind
 ok_steps=0
 
 log() {
@@ -235,11 +239,16 @@ run() {  # a command with its output in the log, and on the terminal when there 
   fi
 }
 
+days_from() {  # $1 — a day (YYYY-MM-DD); the days from it to today
+  # Noon to noon, rounded: `date` fills a missing hour in from the clock, which may tick between
+  # the two calls, and a day on which the clocks change is not 86400 seconds long.
+  print $(( ($(date -j -f '%F %T' "$today 12:00:00" +%s) - $(date -j -f '%F %T' "$1 12:00:00" +%s) + 43200) / 86400 ))
+}
+
 days_since() {  # $1 — a key; the days since it was first seen waiting
-  local f=$STATE/since/$1 first
+  local f=$STATE/since/$1
   [[ -r $f ]] || print $today > $f
-  first=$(<$f)
-  print $(( ($(date -j -f %F $today +%s) - $(date -j -f %F $first +%s)) / 86400 ))
+  days_from $(<$f)
 }
 
 self_update() {  # the checkout this copy was installed from: pull it, take a newer script
@@ -301,14 +310,107 @@ is_open() {  # $1 — «Name.app»: is it running?
   pgrep -aqf "/${1//(#m)[^[:alnum:] _-]/\\$MATCH}/Contents/MacOS/"
 }
 
+app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version or past it, 1 behind, 2 cannot tell
+  # REPLY — the version on disk as the app states it.
+  local short long have want=${2%%,*} i
+  local -a a b
+  short=$(defaults read $1/Contents/Info CFBundleShortVersionString 2>/dev/null)
+  long=$(defaults read $1/Contents/Info CFBundleVersion 2>/dev/null)
+  REPLY="$short/$long"
+  [[ -n $short && ( $2 == $short || $2 == "$short,$long" ) ]] && return 0
+  [[ -n $long && $2 == $long ]] && return 0
+  # Order is trusted only between plain dotted numbers with as many parts as the cask's version
+  # has («7.2.5 (90525)» and a build counter like «8000100» say nothing); the version the
+  # owner sees is asked first.
+  [[ $want =~ '^[0-9]+(\.[0-9]+)*$' ]] || return 2
+  b=(${(s:.:)want})
+  for have in $short $long; do
+    [[ $have =~ '^[0-9]+(\.[0-9]+)*$' ]] || continue
+    a=(${(s:.:)have})
+    (( $#a == $#b )) || continue
+    for i in {1..$#a}; do
+      (( 10#$a[i] > 10#$b[i] )) && return 0   # the app updated itself past the cask
+      (( 10#$a[i] < 10#$b[i] )) && return 1
+    done
+    [[ $2 == *,* ]] && return 2   # the same version, and the build after the comma did not match
+    return 0
+  done
+  return 2
+}
+
 step_casks() {
-  local json info token pkg auto apps app running needs_sudo
-  local -a names todo
+  local json greedy info token pkg auto apps ids gone version app id running needs_sudo d f on_disk first was scanned=0 listed=1
+  local -a names extra todo found behind
+  local -A by_id
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
   names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
-  (( $#names )) || { log "casks: all current"; return }
-  info=$(brew info --cask --json=v2 $names 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
-  while IFS=$'\t' read -r token pkg auto apps; do
+  # An app that updates itself and came from an installer (.pkg) is never in that list: Homebrew
+  # reads the version on disk only where the cask is one app. The greedy list has it, by the
+  # version Homebrew recorded at install — and with it every one-app cask whose record is stale
+  # though the app is current, so only installer casks are taken from here.
+  if greedy=$(brew outdated --cask --greedy-auto-updates --json=v2 2>> $log); then
+    extra=(${(f)"$(jq -r '.casks[].name' <<< $greedy)"})
+    extra=(${extra:|names})
+  else
+    failures+=("Homebrew: нет списка приложений с установщиком")
+    listed=0   # nothing is known about them this time: the days they have been behind stay
+  fi
+  if (( ! $#names && ! $#extra )); then
+    log "casks: all current"
+    (( listed )) && rm -f $STATE/since/lag-*(N)
+    return
+  fi
+  info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
+  while IFS=$'\t' read -r token pkg auto version apps ids gone; do
+    if [[ $auto == true && $pkg == true ]]; then
+      # Its app is the one in the Applications folders whose bundle id the cask names as the
+      # app to quit. Homebrew's record goes stale once the app updates itself, so the version
+      # on disk decides: at the cask's version or past it, the cask is not behind. Where no
+      # app is found, several are, or the versions cannot be compared, Homebrew's record
+      # stands and the cask counts as behind — one run from a terminal then sets the record
+      # right.
+      if (( ! scanned )); then
+        scanned=1
+        for app in /Applications/*.app(N) $HOME/Applications/*.app(N); do
+          id=$(defaults read $app/Contents/Info CFBundleIdentifier 2>/dev/null) || continue
+          [[ -n $id ]] && by_id[$id]+=$app$'\n'
+        done
+      fi
+      found=()
+      for id in ${(s:|:)ids}; do found+=(${(f)by_id[$id]}); done
+      found=(${(u)found})
+      on_disk=-
+      if (( $#found == 1 )); then
+        if app_current $found[1] $version; then
+          log "casks: $token is current on disk, whatever Homebrew recorded"
+          continue
+        fi
+        on_disk=$REPLY
+      fi
+      # Open is asked of every app the cask is known by: the one found, the cask's own `app`
+      # and what its `uninstall` deletes. A cask that names none of them cannot be asked, and
+      # from a terminal it is then upgraded as if closed.
+      running=0
+      for app in ${found:t} ${(s:|:)apps} ${(s:|:)gone}; do is_open $app && running=1; done
+      # The days it has been behind, counted anew once the version on disk has changed: the
+      # app did update itself then, the cask merely moved on again.
+      f=$STATE/since/lag-$token first= was=
+      [[ -r $f ]] && read -r first was < $f
+      [[ -n $first && $was == $on_disk ]] || print -r -- "$today $on_disk" > $f
+      behind+=($token)
+      # The installer calls sudo, so unattended the cask waits; from a terminal it is upgraded
+      # unless its app is open. Its own updater gets LAG_DAYS to catch up before the wait is
+      # reported.
+      if (( scheduled || running )); then
+        read -r first was < $f
+        d=$(days_from $first)
+        if (( d >= LAG_DAYS )); then lagging+=($token) lag_days[$token]=$d; else self_left+=($token); fi
+        continue
+      fi
+      todo+=($token)
+      continue
+    fi
+    (( ${extra[(Ie)$token]} )) && continue   # in the greedy list only, and no installer: as Homebrew judged it
     running=0 needs_sudo=$pkg
     if (( scheduled )) || [[ $auto == true ]]; then
       for app in ${(s:|:)apps}; do
@@ -324,26 +426,41 @@ step_casks() {
     fi
     if [[ $auto == true ]]; then
       # An app that updates itself does so on its next restart, so it waits for nobody. It is
-      # left to its own updater in any run while it is open or when the cask is an installer
-      # (nothing says whether what a .pkg installed is open), and unattended also where
+      # left to its own updater in any run while it is open, and unattended also where
       # replacing it needs Touch ID.
-      (( running )) || [[ $pkg == true ]] || { (( scheduled )) && [[ $needs_sudo == true ]] } && { self_left+=($token); continue }
+      (( running )) || { (( scheduled )) && [[ $needs_sudo == true ]] } && { self_left+=($token); continue }
     elif (( scheduled )); then
       [[ $needs_sudo == true ]] && { need_touch+=($token); continue }
       (( running )) && { open_apps+=($token); continue }
     fi
     todo+=($token)
+  # A list starts with «|» so that an empty one is still a field: `read` folds empty ones.
   done < <(jq -r '.casks[] | [
       .token,
       (any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) | tostring),
       (.auto_updates == true | tostring),
-      ([.artifacts[] | select(type == "object" and has("app")) | .app[]
-        | if type == "string" then . else (.target // empty) end | split("/") | last] | join("|"))
+      (.version // "" | tostring | if . == "" then "-" else . end),
+      "|" + ([.artifacts[] | select(type == "object" and has("app")) | .app[]
+        | if type == "string" then . else (.target // empty) end | split("/") | last] | join("|")),
+      "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
+        | (.quit, .signal) | .. | strings] | unique | join("|")),
+      "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
+        | (.delete, .trash) | .. | strings | select(test("\\.app/?$")) | sub("/$"; "") | split("/") | last] | unique | join("|"))
     ] | @tsv' <<< $info)
+  if (( listed )); then
+    for f in $STATE/since/lag-*(N); do (( ${behind[(Ie)${${f:t}#lag-}]} )) || rm -f $f; done   # caught up
+  fi
   (( $#self_left )) && log "casks: left to their own updater: $self_left"
+  (( $#lagging )) && log "casks: behind for $LAG_DAYS days or more, waiting for a run from a terminal: $lagging"
   (( $#todo )) || return 0
   log "casks: upgrading $todo"
-  if run brew upgrade --cask $todo; then upgraded+=($todo); else failures+=("Homebrew, приложения: ${(j:, :)todo}"); fi
+  if run brew upgrade --cask $todo; then
+    upgraded+=($todo)
+    for token in $todo; do rm -f $STATE/since/lag-$token; done
+  else
+    # The days an app has been behind stay: it is no further on than before the try.
+    failures+=("Homebrew, приложения: ${(j:, :)todo}")
+  fi
 }
 
 # Homebrew falls back to sudo when macOS refuses it a change to an app; unattended that is a
@@ -355,19 +472,25 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
   # step_casks keeps it current. The cask is looked up in Homebrew's list of every cask: the
   # one that names both the app's file and its bundle id, whatever the cask itself is called
   # («Yandex.Telemost.app» is `yandextelemost`; «Transfer» of Elektron is not `transfer`).
-  # One app gets one cask, chosen before anything is tried, and never a channel (`foo@beta`):
-  # a stable app must not be recorded as a beta and then upgraded into one.
-  # Homebrew adopts an app only where the cask keeps it, so a cask that installs under another
-  # name or folder is left alone — adopting it would put a second copy beside the first.
+  # Several casks may name one app — a channel (`foo@beta`), an installer of something else that
+  # only removes it. When one of them is installed and is an installer, the app is taken to be
+  # what it installed (nothing says what a .pkg puts on disk) and is passed by; an installed
+  # cask that keeps its own app elsewhere merely mentions this one and decides nothing.
+  # Otherwise one app gets one cask, chosen before anything is tried: the first, by name, that
+  # Homebrew can adopt — never a channel (a stable app must not be recorded as a beta and then
+  # upgraded into one), never an installer, and only a cask that keeps the app where it lies
+  # (adopting one that installs under another name or folder would put a second copy beside
+  # the first). When that cask cannot take the app over, no other is tried in its place.
   # What was found and not taken over is named in `mac-update status`.
   # $STATE/adopt/<cask> holds the day Homebrew last failed to take an app over.
   local -a lists=(${HOMEBREW_CACHE:-$HOME/Library/Caches/Homebrew}/api/internal/packages.*.jws.json(Nom))
-  local installed owned have found info app name id token verdict f
-  local -a seen chosen
-  local -A matches ids cask
+  local installed owned have have_pkg found info app name id token verdict why f
+  local -a seen chosen cands ask
+  local -A matches ids wanted
   (( $#lists )) || { log "adopt: Homebrew's list of casks is not on disk — skipped"; return }
   installed=$(brew info --cask --json=v2 --installed 2>> $log) || { log "adopt: no list of installed casks — skipped"; return }
   have=$(jq -r '.casks[].token' <<< $installed)
+  have_pkg=$(jq -r '.casks[] | select(any(.artifacts[]; type == "object" and (has("pkg") or has("installer")))) | .token' <<< $installed)
   owned=$(jq -r '.casks[].artifacts[] | select(type == "object" and has("app"))
     | (.app[] | if type == "string" then . else (.target // empty) end), (.target // empty)
     | split("/") | last' <<< $installed)
@@ -394,44 +517,58 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
     ids[$app]=$id
   done <<< $found
   for app in ${(ko)matches}; do
-    token=
+    cands=()
     for f in ${(o)=matches[$app]}; do
-      [[ $f == *@* ]] || { token=$f; break }
+      if grep -qxF -- $f <<< $have_pkg; then
+        log "adopt: ${app:t} passed by — the installed cask $f, an installer, names it"
+        continue 2
+      fi
+      grep -qxF -- $f <<< $have && continue   # installed, and its own app is another one
+      [[ $f == *@* ]] || cands+=($f)
     done
-    if [[ -z $token ]]; then
-      left_alone+=("${app:t:r} (${${=matches[$app]}[1]}: a channel of the app, not taken over by itself)")
-      log "adopt: ${app:t} left alone — only a channel cask matches: $matches[$app]"
+    if (( ! $#cands )); then
+      for f in ${(o)=matches[$app]}; do
+        grep -qxF -- $f <<< $have && continue
+        left_alone+=("${app:t:r} ($f: a channel of the app, not taken over by itself)")
+        log "adopt: ${app:t} left alone — only a channel cask matches: $matches[$app]"
+        break
+      done
       continue
     fi
-    grep -qxF -- $token <<< $have && continue
-    cask[$app]=$token
+    wanted[$app]="$cands"
+    ask+=($cands)
   done
-  chosen=(${(u)${(v)cask}})
-  for f in $STATE/adopt/*(N); do (( ${chosen[(Ie)${f:t}]} )) || rm -f $f; done   # no longer in question
-  if (( ! $#chosen )); then
+  ask=(${(u)ask})
+  if (( ! $#ask )); then
+    rm -f $STATE/adopt/*(N)   # no longer in question
     (( $#left_alone )) || log "adopt: nothing new outside Homebrew that it has"
     return
   fi
-  info=$(brew info --cask --json=v2 $chosen 2>> $log) || {
+  info=$(brew info --cask --json=v2 $ask 2>> $log) || {
     log "adopt: no cask details — skipped"
-    for app in ${(ko)cask}; do left_alone+=("${app:t:r} ($cask[$app]: Homebrew gave no details of the cask)"); done
+    for app in ${(ko)wanted}; do left_alone+=("${app:t:r} (${wanted[$app]%% *}: Homebrew gave no details of the cask)"); done
     return
   }
-  for app in ${(ko)cask}; do
-    token=$cask[$app]
-    verdict=$(jq -r --arg t $token --arg p $app --arg id $ids[$app] '.casks[] | select(.token == $t)
-      | [.artifacts[] | select(type == "object" and has("app")) | .target // empty] as $kept
-      | if any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) then "it has an installer"
-        elif ($kept | index($p)) == null then "Homebrew keeps it at " + ($kept | join(", "))
-        elif (tojson | contains($id)) then "same"
-        else "bundle id not in the cask" end' <<< $info)
-    if [[ $verdict != same ]]; then
-      left_alone+=("${app:t:r} ($token: ${verdict:-no details})")
-      log "adopt: ${app:t} left alone — cask $token: ${verdict:-no details}"
+  for app in ${(ko)wanted}; do
+    token= why=
+    for f in ${=wanted[$app]}; do
+      verdict=$(jq -r --arg t $f --arg p $app --arg id $ids[$app] '.casks[] | select(.token == $t)
+        | [.artifacts[] | select(type == "object" and has("app")) | .target // empty] as $kept
+        | if any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) then "it has an installer"
+          elif ($kept | index($p)) == null then "Homebrew keeps it at " + ($kept | join(", "))
+          elif (tojson | contains($id)) then "same"
+          else "bundle id not in the cask" end' <<< $info)
+      [[ $verdict == same ]] && { token=$f; break }
+      why+="${why:+ · }$f: ${verdict:-no details}"
+    done
+    if [[ -z $token ]]; then
+      left_alone+=("${app:t:r} ($why)")
+      log "adopt: ${app:t} left alone — $why"
       continue
     fi
+    chosen+=($token)
     f=$STATE/adopt/$token
-    if [[ -r $f ]] && (( ($(date -j -f %F $today +%s) - $(date -j -f %F $(<$f) +%s)) / 86400 < ADOPT_RETRY_DAYS )); then
+    if [[ -r $f ]] && (( $(days_from $(<$f)) < ADOPT_RETRY_DAYS )); then
       left_alone+=("${app:t:r} ($token: Homebrew could not take it over on $(<$f))")
       continue
     fi
@@ -445,6 +582,7 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
       log "adopt: $token not taken over — next try in $ADOPT_RETRY_DAYS days"
     fi
   done
+  for f in $STATE/adopt/*(N); do (( ${chosen[(Ie)${f:t}]} )) || rm -f $f; done   # no longer in question
 }
 
 step_app_store() {  # mas needs root, so only from a terminal; unattended the App Store updates its apps itself
@@ -506,7 +644,8 @@ report() {
 }
 
 finish() {
-  local mark=true d os text
+  local mark=true d os text t
+  local -a lag_en lag_ru
   (( tries++ ))
   clean=1
   (( $#failures )) && clean=0
@@ -534,6 +673,13 @@ finish() {
     fi
   fi
 
+  # Each of these has been behind for LAG_DAYS already, so the line is a warning at once.
+  if (( $#lagging )); then
+    for t in $lagging; do lag_en+=("$t ($lag_days[$t] d)") lag_ru+=("$t ($lag_days[$t] дн.)"); done
+    item "Приложения с установщиком" warning "закрой их и запусти mac-update в терминале · отстают: ${(j:, :)lag_ru}"
+    mark=false
+  fi
+
   os=$(sw_vers -productVersion)
   if (( $#os_waiting )); then
     d=$(days_since restart)
@@ -555,6 +701,7 @@ finish() {
     (( $#need_touch )) && print "waiting for Touch ID (run mac-update in a terminal): $need_touch"
     (( $#open_apps )) && print "waiting for the app to be closed: $open_apps"
     (( $#self_left )) && print "behind, left to their own updater: $self_left"
+    (( $#lagging )) && print "behind, their own updater did not catch up (close the app, run mac-update in a terminal): ${(j:, :)lag_en}"
     (( $#adopted )) && print "taken under Homebrew: $adopted"
     (( $#left_alone )) && print "in Homebrew, not taken over: ${(j:; :)left_alone}"
     (( $#os_waiting )) && print "waiting for a restart (macOS installs it at night on power): $os_waiting"
