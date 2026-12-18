@@ -23,7 +23,8 @@ case "$*" in
     [[ -z $STUB_GREEDY_FAIL ]] || exit 1
     cat $STUB_FIX/outdated-greedy.json 2>/dev/null || cat $STUB_FIX/outdated.json 2>/dev/null || print "{\"casks\":[]}" ;;
   "info --cask --json=v2 --installed") cat $STUB_FIX/installed.json 2>/dev/null || print "{\"casks\":[]}" ;;
-  "info --cask --json=v2 "*) shift 3; jq --args ".casks |= map(select(.token as \$t | \$ARGS.positional | index(\$t)))" "$@" < $STUB_FIX/info.json ;;
+  "upgrade --cask "*) [[ -z $STUB_UPGRADE_FAIL ]] ;;
+  "info --cask --json=v2 "*) [[ -z $STUB_INFO_FAIL ]] || exit 1; shift 3; jq --args ".casks |= map(select(.token as \$t | \$ARGS.positional | index(\$t)))" "$@" < $STUB_FIX/info.json ;;
   "install --cask --adopt "*) [[ -z $STUB_ADOPT_FAIL ]] ;;
 esac'
 stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
@@ -174,7 +175,7 @@ app $h "Lag Ahead"   tech.morgunov.ahead  2.10.0          77
 app $h "Lag Build"   tech.morgunov.build  "7.2.5 (90525)" 7.2.5.90525
 app $h "Open Lag"    tech.morgunov.openlag 3.0.0          300
 print '{"casks":[{"name":"plain"}]}' > $h/fix/outdated.json
-print '{"casks":[{"name":"plain"},{"name":"lag-behind"},{"name":"lag-current"},{"name":"lag-ahead"},{"name":"lag-build"},{"name":"lag-open"},{"name":"lag-unknown"},{"name":"stale-record"}]}' > $h/fix/outdated-greedy.json
+print '{"casks":[{"name":"plain"},{"name":"lag-behind"},{"name":"lag-current"},{"name":"lag-ahead"},{"name":"lag-build"},{"name":"lag-open"},{"name":"lag-unknown"},{"name":"lag-gone"},{"name":"stale-record"}]}' > $h/fix/outdated-greedy.json
 jq -n '{casks: [
   {token: "plain",        auto_updates: null, version: "2.0", artifacts: [{app: ["Plain.app"], target: "/Applications/Plain.app"}]},
   {token: "lag-behind",   auto_updates: true, version: "8.0.1.0", artifacts: [{uninstall: [{quit: ["tech.morgunov.lag", "tech.morgunov.lag.service"], pkgutil: "tech.morgunov.lag"}]}, {pkg: ["Lag.pkg"]}]},
@@ -183,18 +184,21 @@ jq -n '{casks: [
   {token: "lag-build",    auto_updates: true, version: "7.2.5.90525", artifacts: [{uninstall: [{signal: ["KILL", "tech.morgunov.build"]}]}, {pkg: ["Build.pkg"]}]},
   {token: "lag-open",     auto_updates: true, version: "3.0.1",   artifacts: [{uninstall: [{signal: [["TERM", "tech.morgunov.openlag"], ["KILL", "tech.morgunov.openlag"]]}]}, {installer: [{script: {executable: "install.sh"}}]}]},
   {token: "lag-unknown",  auto_updates: true, version: "5.0",     artifacts: [{uninstall: [{pkgutil: "tech.morgunov.unknown"}]}, {pkg: ["Unknown.pkg"]}]},
+  {token: "lag-gone",     auto_updates: true, version: "4.0",     artifacts: [{uninstall: [{pkgutil: "tech.morgunov.gone", delete: ["/Applications/Open Gone.app", "/Library/Gone"]}]}, {pkg: ["Gone.pkg"]}]},
   {token: "stale-record", auto_updates: true, version: "9.0",     artifacts: [{app: ["Stale Record.app"], target: "/Applications/Stale Record.app"}]}]}' > $h/fix/info.json
 run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
 check "installer: Homebrew is asked for the greedy list too" grep -qx "outdated --cask --greedy-auto-updates --json=v2" $h/log/brew
 check "installer: unattended none is upgraded, the ordinary cask is" grep -qx "upgrade --cask plain" $h/log/brew
-check "installer: the first days it is left to its own updater; current, ahead or one-app is not named" grep -qx "behind, left to their own updater: lag-behind lag-open lag-unknown" $s/last
+check "installer: the first days it is left to its own updater; current, ahead or one-app is not named" grep -qx "behind, left to their own updater: lag-behind lag-open lag-unknown lag-gone" $s/last
 check "installer: the first days the run is clean and nothing is reported" zsh -c "(( $rc == 0 )) && jq -e '.heartbeat == true and (.items | length == 3)' $s/report.json && ! grep -q 'did not catch up' $s/last"
-check "installer: the day it fell behind is kept" test "$(cat $s/since/lag-lag-behind)" = "$today"
+check "installer: the day it fell behind is kept, with the version on disk" test "$(cat $s/since/lag-lag-behind)" = "$today 8.0.0.0/8000000"
 # Five days on: it waits for the owner — a line in status and in the report, no «alive» mark, and
 # still no failure. An app that caught up in the meantime drops out and its count starts anew.
 old=$(date -v-5d +%F)
-for t in lag-behind lag-open lag-unknown; do print $old > $s/since/lag-$t; done
+print "$old 8.0.0.0/8000000" > $s/since/lag-lag-behind
+print "$old 3.0.0/300" > $s/since/lag-lag-open
+print "$old -" > $s/since/lag-lag-unknown
 app $h "Open Lag" tech.morgunov.openlag 3.0.1 301
 print "$today 0 0" > $s/day
 run_in $h --scheduled; rc=$?
@@ -203,31 +207,45 @@ check "installer: and the report brings it up without the mark" jq -e '.heartbea
 check "installer: waiting is not a failure" zsh -c "(( $rc == 0 )) && grep -q '^result: clean' $s/last && [[ \"\$(cat $s/day)\" == '$today 1 1' ]]"
 check "installer: still never upgraded unattended" zsh -c "! grep -q 'upgrade --cask.*lag-' $h/log/brew"
 check "installer: the app that caught up is forgotten" test ! -e $s/since/lag-lag-open
+# The app updated itself and the cask moved on again: it is behind anew, not for five days.
+app $h "Lag Behind" tech.morgunov.lag 8.0.0.5 8000005
+print "$today 0 0" > $s/day
+run_in $h --scheduled
+check "installer: the count starts anew once the app has updated itself" zsh -c "[[ \"\$(cat $s/since/lag-lag-behind)\" == '$today 8.0.0.5/8000005' ]] && grep -q '^behind, left to their own updater: lag-behind' $s/last && grep -qx 'behind, their own updater did not catch up (close the app, run mac-update in a terminal): lag-unknown (5 d)' $s/last"
+app $h "Lag Behind" tech.morgunov.lag 8.0.0.0 8000000
+print "$old 8.0.0.0/8000000" > $s/since/lag-lag-behind
 # From a terminal: upgraded — the one whose version cannot be read too — except the open app.
 app $h "Open Lag" tech.morgunov.openlag 3.0.0 300
-t=$work/installer-terminal; mkdir -p $t; cp -R $h/fix $h/Applications $t/
-run_in $t >/dev/null
+# An app is open whether the cask names it by bundle id or as what its `uninstall` deletes. A
+# failed upgrade does not start the count of days anew; a good one ends it.
+t=$work/installer-terminal; mkdir -p $t/.local/state/mac-update; cp -R $h/fix $h/Applications $t/; cp -R $s/since $t/.local/state/mac-update/
+STUB_UPGRADE_FAIL=1 run_in $t >/dev/null
 check "installer, from a terminal: upgraded, but not while the app is open" grep -qx "upgrade --cask plain lag-behind lag-unknown" $t/log/brew
-check "installer, from a terminal: the open one is left to its own updater" grep -qx "behind, left to their own updater: lag-open" $t/.local/state/mac-update/last
+check "installer, from a terminal: the open ones are left to their own updater" grep -qx "behind, left to their own updater: lag-open lag-gone" $t/.local/state/mac-update/last
+check "installer, from a terminal: a failed upgrade keeps the days it has been behind" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old 8.0.0.0/8000000"
+run_in $t >/dev/null
+check "installer, from a terminal: a good upgrade ends the count" zsh -c "[[ ! -e $t/.local/state/mac-update/since/lag-lag-behind && ! -e $t/.local/state/mac-update/since/lag-lag-unknown ]]"
 # Homebrew gives no greedy list: the step says so, the ordinary cask is still upgraded.
 t=$work/installer-nolist; mkdir -p $t/.local/state/mac-update/since; cp -R $h/fix $t/
-print $old > $t/.local/state/mac-update/since/lag-lag-behind
+print "$old 8.0.0.0/8000000" > $t/.local/state/mac-update/since/lag-lag-behind
 STUB_GREEDY_FAIL=1 run_in $t --scheduled; rc=$?
 check "installer: no greedy list is a failed step" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — Homebrew: нет списка приложений с установщиком' $t/.local/state/mac-update/last"
 check "installer: the ordinary cask is upgraded all the same" grep -qx "upgrade --cask plain" $t/log/brew
-check "installer: and the days an app has been behind are not forgotten" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old"
+check "installer: and the days an app has been behind are not forgotten" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old 8.0.0.0/8000000"
 
 # 10. Adoption: the cask is found by the app's file and bundle id, whatever it is called and
 #    wherever the app lies in its archive; a cask that keeps the app elsewhere is named and left
 #    alone; a namesake with another id is not a match; a channel cask is never taken — neither
 #    in place of the release cask that failed nor when it is the only match. Of several casks
 #    that name one app the first Homebrew can adopt is chosen — not an installer that merely
-#    removes the app — and when it fails no other is tried. An app one of whose casks is
-#    installed already is passed by in silence.
+#    removes the app — and when it fails no other is tried. An app that an installed installer
+#    cask names is passed by in silence; an installed cask that keeps another app and merely
+#    mentions this one decides nothing.
 h=$work/adopt; mkdir -p $h/fix $h/no-cache/api/internal
 for app in "Mac Update Demo" "Mac.Update.Renamed" "Mac Update Namesake" "Mac Update Channel"; do mkdir -p "$h/Applications/$app.app/Contents"; done
 app $h "Mac Update Kept" tech.morgunov.kept 1.0 1
 jq -n '{payload: ({casks: {
+  "a-zapper": {raw_artifacts: [[":app", ["Zapper.app"]], [":zap", {":trash": ["~/Library/Preferences/tech.morgunov.demo.plist", "/Applications/Mac Update Demo.app"]}]]},
   "a-suite":  {raw_artifacts: [[":pkg", ["Suite.pkg"]], [":uninstall", {":quit": "tech.morgunov.demo", ":delete": "/Applications/Mac Update Demo.app"}]]},
   "mud-twin": {raw_artifacts: [[":app", ["Mac Update Demo.app"]], [":zap", {":trash": "~/Library/Preferences/tech.morgunov.demo.plist"}]]},
   "kept":     {raw_artifacts: [[":app", ["Mac Update Kept.app"]], [":uninstall", {":quit": "tech.morgunov.kept"}]]},
@@ -238,7 +256,7 @@ jq -n '{payload: ({casks: {
   "mur":      {raw_artifacts: [[":app", ["Mac.Update.Renamed.app", {":target": "Mac Update Renamed.app"}]], [":uninstall", {":quit": "tech.morgunov.renamed"}]]},
   "namesake": {raw_artifacts: [[":app", ["Mac Update Namesake.app"]], [":uninstall", {":quit": "com.someone.else"}]]}}} | tojson)}' \
   > $h/no-cache/api/internal/packages.test.jws.json
-print '{"casks":[{"token":"kept-pkg","artifacts":[{"pkg":["Kept.pkg"]},{"uninstall":[{"quit":"tech.morgunov.kept"}]}]}]}' > $h/fix/installed.json
+print '{"casks":[{"token":"kept-pkg","artifacts":[{"pkg":["Kept.pkg"]},{"uninstall":[{"quit":"tech.morgunov.kept"}]}]},{"token":"a-zapper","artifacts":[{"app":["Zapper.app"],"target":"/Applications/Zapper.app"}]}]}' > $h/fix/installed.json
 jq -n --arg apps $h/Applications '{casks: [
   {token: "a-suite", artifacts: [{pkg: ["Suite.pkg"]}, {uninstall: [{quit: "tech.morgunov.demo", delete: "/Applications/Mac Update Demo.app"}]}]},
   {token: "mud-twin", artifacts: [{app: ["Mac Update Demo.app"], target: "\($apps)/Mac Update Demo.app"}, {zap: [{trash: "~/Library/Preferences/tech.morgunov.demo.plist"}]}]},
@@ -252,7 +270,8 @@ check "adoption: a namesake with another id is not looked up" zsh -c "! grep -q 
 check "adoption: Homebrew is asked about every cask that names the app" grep -qx "info --cask --json=v2 a-suite mud mud-twin mur" $h/log/brew
 check "adoption: an installer that names the app does not win over its own cask" zsh -c "! grep -q -- '--adopt a-suite' $h/log/brew && ! grep -q 'Mac Update Demo (a-suite' $s/last"
 check "adoption: no other cask is tried when the chosen one fails" zsh -c "! grep -q -- '--adopt mud-twin' $h/log/brew"
-check "adoption: an app one of whose casks is installed is passed by in silence" zsh -c "! grep -q -- '--adopt kept' $h/log/brew && ! grep -q 'info .*kept' $h/log/brew && ! grep -q 'Mac Update Kept' $s/last"
+check "adoption: an app that an installed installer cask names is passed by, silent in status" zsh -c "! grep -q -- '--adopt kept' $h/log/brew && ! grep -q 'info .*kept' $h/log/brew && ! grep -q 'Mac Update Kept' $s/last && grep -q 'adopt: Mac Update Kept.app passed by' $h/Library/Logs/mac-update/$today.log"
+check "adoption: an installed cask that merely mentions the app does not hide it" zsh -c "! grep -q 'a-zapper' $h/log/brew"
 check "adoption: a cask that keeps the app elsewhere is not adopted" zsh -c "! grep -q -- '--adopt mur' $h/log/brew"
 check "adoption: a channel cask is not tried when the release cask fails" zsh -c "! grep -q 'mud@beta' $h/log/brew"
 check "adoption: a channel cask alone is not taken" zsh -c "! grep -q 'muc@nightly' $h/log/brew"
@@ -265,6 +284,9 @@ run_in $h --scheduled
 check "adoption: a failed one is not tried again the same week" test "$(grep -c -- '--adopt mud' $h/log/brew)" -eq 1
 check "adoption: nor is its channel or another cask tried in the meantime" zsh -c "! grep -q 'mud@beta' $h/log/brew && ! grep -q -- '--adopt mud-twin' $h/log/brew"
 check "adoption: and is still named" grep -q "not taken over: .*Mac Update Demo (mud: Homebrew could not take it over on $today)" $s/last
+print "$today 0 0" > $s/day
+STUB_INFO_FAIL=1 run_in $h --scheduled
+check "adoption: with no details from Homebrew the cask is named in full" grep -q "Mac.Update.Renamed (mur: Homebrew gave no details of the cask)" $s/last
 command rm -f $s/adopt/mud; print "$today 0 0" > $s/day
 run_in $h --scheduled
 check "adoption: taken over once Homebrew can" grep -qx "taken under Homebrew: mud" $s/last

@@ -311,10 +311,12 @@ is_open() {  # $1 — «Name.app»: is it running?
 }
 
 app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version or past it, 1 behind, 2 cannot tell
+  # REPLY — the version on disk as the app states it.
   local short long have want=${2%%,*} i
   local -a a b
   short=$(defaults read $1/Contents/Info CFBundleShortVersionString 2>/dev/null)
   long=$(defaults read $1/Contents/Info CFBundleVersion 2>/dev/null)
+  REPLY="$short/$long"
   [[ -n $short && ( $2 == $short || $2 == "$short,$long" ) ]] && return 0
   [[ -n $long && $2 == $long ]] && return 0
   # Order is trusted only between plain dotted numbers with as many parts as the cask's version
@@ -337,7 +339,7 @@ app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version o
 }
 
 step_casks() {
-  local json greedy info token pkg auto apps ids version app id running needs_sudo d f scanned=0 listed=1
+  local json greedy info token pkg auto apps ids gone version app id running needs_sudo d f on_disk first was scanned=0 listed=1
   local -a names extra todo found behind
   local -A by_id
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
@@ -359,7 +361,7 @@ step_casks() {
     return
   fi
   info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
-  while IFS=$'\t' read -r token pkg auto version apps ids; do
+  while IFS=$'\t' read -r token pkg auto version apps ids gone; do
     if [[ $auto == true && $pkg == true ]]; then
       # Its app is the one in the Applications folders whose bundle id the cask names as the
       # app to quit. Homebrew's record goes stale once the app updates itself, so the version
@@ -377,18 +379,31 @@ step_casks() {
       found=()
       for id in ${(s:|:)ids}; do found+=(${(f)by_id[$id]}); done
       found=(${(u)found})
-      if (( $#found == 1 )) && app_current $found[1] $version; then
-        log "casks: $token is current on disk, whatever Homebrew recorded"
-        continue
+      on_disk=-
+      if (( $#found == 1 )); then
+        if app_current $found[1] $version; then
+          log "casks: $token is current on disk, whatever Homebrew recorded"
+          continue
+        fi
+        on_disk=$REPLY
       fi
+      # Open is asked of every app the cask is known by: the one found, the cask's own `app`
+      # and what its `uninstall` deletes. A cask that names none of them cannot be asked, and
+      # from a terminal it is then upgraded as if closed.
       running=0
-      for app in $found; do is_open ${app:t} && running=1; done
+      for app in ${found:t} ${(s:|:)apps} ${(s:|:)gone}; do is_open $app && running=1; done
+      # The days it has been behind, counted anew once the version on disk has changed: the
+      # app did update itself then, the cask merely moved on again.
+      f=$STATE/since/lag-$token first= was=
+      [[ -r $f ]] && read -r first was < $f
+      [[ -n $first && $was == $on_disk ]] || print -r -- "$today $on_disk" > $f
+      behind+=($token)
       # The installer calls sudo, so unattended the cask waits; from a terminal it is upgraded
       # unless its app is open. Its own updater gets LAG_DAYS to catch up before the wait is
       # reported.
       if (( scheduled || running )); then
-        behind+=($token)
-        d=$(days_since lag-$token)
+        read -r first was < $f
+        d=$(days_from $first)
         if (( d >= LAG_DAYS )); then lagging+=($token) lag_days[$token]=$d; else self_left+=($token); fi
         continue
       fi
@@ -428,7 +443,9 @@ step_casks() {
       "|" + ([.artifacts[] | select(type == "object" and has("app")) | .app[]
         | if type == "string" then . else (.target // empty) end | split("/") | last] | join("|")),
       "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
-        | (.quit, .signal) | .. | strings] | unique | join("|"))
+        | (.quit, .signal) | .. | strings] | unique | join("|")),
+      "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
+        | (.delete, .trash) | .. | strings | select(test("\\.app/?$")) | sub("/$"; "") | split("/") | last] | unique | join("|"))
     ] | @tsv' <<< $info)
   if (( listed )); then
     for f in $STATE/since/lag-*(N); do (( ${behind[(Ie)${${f:t}#lag-}]} )) || rm -f $f; done   # caught up
@@ -437,7 +454,13 @@ step_casks() {
   (( $#lagging )) && log "casks: behind for $LAG_DAYS days or more, waiting for a run from a terminal: $lagging"
   (( $#todo )) || return 0
   log "casks: upgrading $todo"
-  if run brew upgrade --cask $todo; then upgraded+=($todo); else failures+=("Homebrew, приложения: ${(j:, :)todo}"); fi
+  if run brew upgrade --cask $todo; then
+    upgraded+=($todo)
+    for token in $todo; do rm -f $STATE/since/lag-$token; done
+  else
+    # The days an app has been behind stay: it is no further on than before the try.
+    failures+=("Homebrew, приложения: ${(j:, :)todo}")
+  fi
 }
 
 # Homebrew falls back to sudo when macOS refuses it a change to an app; unattended that is a
@@ -450,7 +473,9 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
   # one that names both the app's file and its bundle id, whatever the cask itself is called
   # («Yandex.Telemost.app» is `yandextelemost`; «Transfer» of Elektron is not `transfer`).
   # Several casks may name one app — a channel (`foo@beta`), an installer of something else that
-  # only removes it. An app that any of them already holds is Homebrew's and is passed by.
+  # only removes it. When one of them is installed and is an installer, the app is taken to be
+  # what it installed (nothing says what a .pkg puts on disk) and is passed by; an installed
+  # cask that keeps its own app elsewhere merely mentions this one and decides nothing.
   # Otherwise one app gets one cask, chosen before anything is tried: the first, by name, that
   # Homebrew can adopt — never a channel (a stable app must not be recorded as a beta and then
   # upgraded into one), never an installer, and only a cask that keeps the app where it lies
@@ -459,12 +484,13 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
   # What was found and not taken over is named in `mac-update status`.
   # $STATE/adopt/<cask> holds the day Homebrew last failed to take an app over.
   local -a lists=(${HOMEBREW_CACHE:-$HOME/Library/Caches/Homebrew}/api/internal/packages.*.jws.json(Nom))
-  local installed owned have found info app name id token verdict why f
+  local installed owned have have_pkg found info app name id token verdict why f
   local -a seen chosen cands ask
   local -A matches ids wanted
   (( $#lists )) || { log "adopt: Homebrew's list of casks is not on disk — skipped"; return }
   installed=$(brew info --cask --json=v2 --installed 2>> $log) || { log "adopt: no list of installed casks — skipped"; return }
   have=$(jq -r '.casks[].token' <<< $installed)
+  have_pkg=$(jq -r '.casks[] | select(any(.artifacts[]; type == "object" and (has("pkg") or has("installer")))) | .token' <<< $installed)
   owned=$(jq -r '.casks[].artifacts[] | select(type == "object" and has("app"))
     | (.app[] | if type == "string" then . else (.target // empty) end), (.target // empty)
     | split("/") | last' <<< $installed)
@@ -493,12 +519,20 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
   for app in ${(ko)matches}; do
     cands=()
     for f in ${(o)=matches[$app]}; do
-      grep -qxF -- $f <<< $have && continue 2   # a cask of this app is installed: nothing to take over
+      if grep -qxF -- $f <<< $have_pkg; then
+        log "adopt: ${app:t} passed by — the installed cask $f, an installer, names it"
+        continue 2
+      fi
+      grep -qxF -- $f <<< $have && continue   # installed, and its own app is another one
       [[ $f == *@* ]] || cands+=($f)
     done
     if (( ! $#cands )); then
-      left_alone+=("${app:t:r} (${${=matches[$app]}[1]}: a channel of the app, not taken over by itself)")
-      log "adopt: ${app:t} left alone — only a channel cask matches: $matches[$app]"
+      for f in ${(o)=matches[$app]}; do
+        grep -qxF -- $f <<< $have && continue
+        left_alone+=("${app:t:r} ($f: a channel of the app, not taken over by itself)")
+        log "adopt: ${app:t} left alone — only a channel cask matches: $matches[$app]"
+        break
+      done
       continue
     fi
     wanted[$app]="$cands"
@@ -512,7 +546,7 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
   fi
   info=$(brew info --cask --json=v2 $ask 2>> $log) || {
     log "adopt: no cask details — skipped"
-    for app in ${(ko)wanted}; do left_alone+=("${app:t:r} (${${=wanted[$app]}[1]}: Homebrew gave no details of the cask)"); done
+    for app in ${(ko)wanted}; do left_alone+=("${app:t:r} (${wanted[$app]%% *}: Homebrew gave no details of the cask)"); done
     return
   }
   for app in ${(ko)wanted}; do
