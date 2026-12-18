@@ -30,8 +30,9 @@ launchd calls `mac-update --scheduled` every hour at :07 and on wake. The script
 | What | Who updates it | Without the owner |
 |---|---|---|
 | Homebrew formulae and whatever else `~/.config/topgrade.toml` lists | `topgrade` | yes |
-| Homebrew casks that do not update themselves | `brew upgrade --cask`, skipping an app that is open (next day) | yes |
-| Apps installed by hand that Homebrew also has | taken under Homebrew as they stand (`brew install --cask --adopt`: the app on disk is not touched). The cask is found by the app's name and must name the app's bundle id; App Store and Setapp apps and casks with an installer are left alone; a miss is looked at again in 7 days | yes |
+| Homebrew casks | `brew upgrade --cask`, skipping an app that is open (next day) | yes |
+| Homebrew casks of apps that update themselves | the app; Homebrew steps in when the version on disk is behind the cask and the app is closed. Open (in any run), or unattended where replacing it needs Touch ID, it is left to its own updater and listed in `mac-update status`. A cask installed from a `.pkg` is always left to the app: Homebrew cannot read its version on disk | yes |
+| Apps installed by hand that Homebrew also has | taken under Homebrew as they stand (`brew install --cask --adopt`: the app on disk is not touched). The cask is looked up in Homebrew's list of every cask by the app's file name and bundle id, whatever the cask is called. App Store and Setapp apps and casks with an installer are left alone, and so is an app that sits under another name or folder than the cask keeps it; a failed takeover (an older version of an app that does not update itself) is tried again in 7 days. What was found and not taken over is listed in `mac-update status` | yes |
 | Casks with a `.pkg` installer, and apps owned by another account (root, a user deleted long ago) | `mac-update` in a terminal — replacing them needs Touch ID | no: reported as waiting, brought up after 7 days |
 | Apps with their own updater | the app; silent updates are switched on in every app that carries Sparkle and has no choice made | yes, on the app's next restart |
 | App Store apps | the App Store; `mas` needs root, so it runs only from a terminal | yes |

@@ -16,9 +16,12 @@ mkdir -p $stubs
 stub() { print -r -- "#!/bin/zsh"$'\n'"$2" > $stubs/$1; chmod +x $stubs/$1 }
 
 stub brew 'print -r -- "$*" >> $STUB_LOG/brew
+print -r -- "${HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS:-unset}" >> $STUB_LOG/brew-switch
 case "$*" in
-  "outdated --cask --json=v2") print "{\"casks\":[]}" ;;
+  "outdated --cask --json=v2") cat $STUB_FIX/outdated.json 2>/dev/null || print "{\"casks\":[]}" ;;
   "info --cask --json=v2 --installed") print "{\"casks\":[]}" ;;
+  "info --cask --json=v2 "*) cat $STUB_FIX/info.json ;;
+  "install --cask --adopt "*) [[ -z $STUB_ADOPT_FAIL ]] ;;
 esac'
 stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
 [[ "$*" == *--dry-run* ]] && exit 0
@@ -28,11 +31,19 @@ print "Brew: OK"; print "tldr: OK"'
 stub softwareupdate 'print "Software Update Tool"; print "No new software available."'
 stub curl 'print -r -- "$*" >> $STUB_LOG/curl
 if [[ "$*" == *"-K -"* ]]; then cat > $STUB_LOG/curl-stdin; print -n 200; fi'
-stub defaults 'exit 1'
+stub defaults 'case "$*" in
+  "read "*"/Applications/Mac Update Demo.app/Contents/Info CFBundleIdentifier") print tech.morgunov.demo ;;
+  "read "*"/Applications/Mac.Update.Renamed.app/Contents/Info CFBundleIdentifier") print tech.morgunov.renamed ;;
+  "read "*"/Applications/Mac Update Namesake.app/Contents/Info CFBundleIdentifier") print tech.morgunov.namesake ;;
+  *) exit 1 ;;
+esac'
+stub pgrep '[[ "$*" == *"/Open "* ]]'
 stub launchctl 'print -r -- "$*" >> $STUB_LOG/launchctl'
 stub pmset "print \"Now drawing from 'AC Power'\""
 stub sw_vers 'print 27.0'
 stub git 'exit 1'
+stub mas 'exit 0'    # a run from a terminal asks the App Store; here it has nothing
+stub sudo 'exit 1'
 
 fails=0
 check() {  # description, then a test command
@@ -43,7 +54,7 @@ check() {  # description, then a test command
 run_in() {  # a fresh home → runs the script there with the stand-ins first on PATH
   local home=$1; shift
   mkdir -p $home/log
-  HOME=$home XDG_STATE_HOME= HOMEBREW_CACHE=$home/no-cache STUB_LOG=$home/log \
+  HOME=$home XDG_STATE_HOME= HOMEBREW_CACHE=$home/no-cache STUB_LOG=$home/log STUB_FIX=$home/fix \
     MAC_UPDATE_TEST_BIN=$stubs zsh $script "$@"
 }
 
@@ -109,6 +120,59 @@ check "a second install does not reload an unchanged job" test "$(grep -c '^boot
 check "a second install keeps an existing topgrade config" test "$(cat $h/.config/topgrade.toml)" = "# mine"
 run_in $h uninstall >/dev/null
 check "uninstall removes the script and the LaunchAgent" zsh -c "[[ ! -e $h/.local/bin/mac-update && ! -e $h/Library/LaunchAgents/tech.morgunov.mac-update.plist ]]"
+
+# 8. An app that updates itself: upgraded when Homebrew lists it and it is closed; open, or with
+#    an installer, it is left to its own updater and waits for nobody. The owner's shell switch
+#    that hides such apps from Homebrew does not reach a run.
+h=$work/selfupdate; mkdir -p $h/fix
+print '{"casks":[{"name":"closed-self"},{"name":"open-self"},{"name":"pkg-self"},{"name":"plain"},{"name":"open-plain"}]}' > $h/fix/outdated.json
+jq -n '{casks: [
+  {token: "closed-self", auto_updates: true,  artifacts: [{app: ["Closed Self.app"], target: "/Applications/Closed Self.app"}]},
+  {token: "open-self",   auto_updates: true,  artifacts: [{app: ["Open Self.app"],   target: "/Applications/Open Self.app"}]},
+  {token: "pkg-self",    auto_updates: true,  artifacts: [{pkg: ["Self.pkg"]}]},
+  {token: "plain",       auto_updates: null,  artifacts: [{app: ["Plain.app"],       target: "/Applications/Plain.app"}]},
+  {token: "open-plain",  auto_updates: false, artifacts: [{app: ["Open Plain.app"],  target: "/Applications/Open Plain.app"}]}]}' > $h/fix/info.json
+HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1 run_in $h --scheduled; rc=$?
+s=$h/.local/state/mac-update
+check "self-updating: the run is clean" test $rc -eq 0
+check "self-updating: the closed app is upgraded with the ordinary one" grep -qx "upgrade --cask closed-self plain" $h/log/brew
+check "self-updating: open or with an installer, left to its own updater" grep -q "^behind, left to their own updater.*: open-self pkg-self$" $s/last
+check "self-updating: nothing waits for Touch ID" zsh -c "! grep -q '^waiting for Touch ID' $s/last"
+check "an ordinary open app still waits to be closed" grep -qx "waiting for the app to be closed: open-plain" $s/last
+check "the shell's switch does not reach Homebrew" zsh -c "! grep -qx 1 $h/log/brew-switch"
+# From a terminal Touch ID is at hand, so only the open one is left to itself.
+t=$work/selfupdate-terminal; mkdir -p $t; cp -R $h/fix $t/fix
+run_in $t >/dev/null
+check "self-updating, from a terminal: all but the open one are upgraded" grep -qx "upgrade --cask closed-self pkg-self plain open-plain" $t/log/brew
+check "self-updating, from a terminal: the open one is left to its own updater" grep -q "^behind, left to their own updater.*: open-self$" $t/.local/state/mac-update/last
+
+# 9. Adoption: the cask is found by the app's file and bundle id, whatever it is called; a cask
+#    that keeps the app elsewhere is named and left alone; a namesake with another id is not a match.
+h=$work/adopt; mkdir -p $h/fix $h/no-cache/api/internal
+for app in "Mac Update Demo" "Mac.Update.Renamed" "Mac Update Namesake"; do mkdir -p "$h/Applications/$app.app/Contents"; done
+jq -n '{payload: ({casks: {
+  "mud":      {raw_artifacts: [[":app", ["Mac Update Demo.app"]], [":zap", {":trash": "~/Library/Preferences/tech.morgunov.demo.plist"}]]},
+  "mur":      {raw_artifacts: [[":app", ["Mac.Update.Renamed.app", {":target": "Mac Update Renamed.app"}]], [":uninstall", {":quit": "tech.morgunov.renamed"}]]},
+  "namesake": {raw_artifacts: [[":app", ["Mac Update Namesake.app"]], [":uninstall", {":quit": "com.someone.else"}]]}}} | tojson)}' \
+  > $h/no-cache/api/internal/packages.test.jws.json
+jq -n --arg apps $h/Applications '{casks: [
+  {token: "mud", artifacts: [{app: ["Mac Update Demo.app"], target: "\($apps)/Mac Update Demo.app"}, {zap: [{trash: "~/Library/Preferences/tech.morgunov.demo.plist"}]}]},
+  {token: "mur", artifacts: [{app: ["Mac.Update.Renamed.app", {target: "Mac Update Renamed.app"}], target: "\($apps)/Mac Update Renamed.app"}, {uninstall: [{quit: "tech.morgunov.renamed"}]}]}]}' > $h/fix/info.json
+STUB_ADOPT_FAIL=1 run_in $h --scheduled
+s=$h/.local/state/mac-update
+check "adoption: the cask is found by file and bundle id" grep -qx "install --cask --adopt mud" $h/log/brew
+check "adoption: a namesake with another id is not looked up" zsh -c "! grep -q namesake $h/log/brew"
+check "adoption: a cask that keeps the app elsewhere is not adopted" zsh -c "! grep -q -- '--adopt mur' $h/log/brew"
+check "adoption: status names what was not taken over and why" grep -q "^in Homebrew, not taken over: Mac Update Demo (mud: Homebrew could not take it over on $today); Mac.Update.Renamed (mur: Homebrew keeps it at $h/Applications/Mac Update Renamed.app)$" $s/last
+check "adoption: a failure is remembered" test "$(cat $s/adopt/mud)" = "$today"
+print "$today 0 0" > $s/day
+run_in $h --scheduled
+check "adoption: a failed one is not tried again the same week" test "$(grep -c -- '--adopt mud' $h/log/brew)" -eq 1
+check "adoption: and is still named" grep -q "not taken over: Mac Update Demo (mud: Homebrew could not take it over on $today)" $s/last
+command rm -f $s/adopt/mud; print "$today 0 0" > $s/day
+run_in $h --scheduled
+check "adoption: taken over once Homebrew can" grep -qx "taken under Homebrew: mud" $s/last
+check "adoption: what was taken over is no longer listed as left" zsh -c "! grep -q 'not taken over: Mac Update Demo' $s/last"
 
 print
 if (( fails )); then print "$fails check(s) failed"; exit 1; fi

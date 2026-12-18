@@ -14,8 +14,9 @@
 #   mac-update resend        sends the last real report again (ends a drill)
 #
 # A run: topgrade (Homebrew formulae, uv, Claude Code, gh extensions and the rest of
-# ~/.config/topgrade.toml) → Homebrew casks → apps installed by hand that Homebrew also has
-# are taken under it as they stand → macOS updates that need no restart → silent
+# ~/.config/topgrade.toml) → Homebrew casks, an app that updates itself included once the
+# version on disk is behind and the app is closed → apps installed by hand that Homebrew
+# also has are taken under it as they stand → macOS updates that need no restart → silent
 # self-update switched on in every app that carries Sparkle. Nothing here calls sudo
 # unattended: a cask installed from a .pkg waits for `mac-update` in a terminal, and a macOS
 # update that restarts the Mac is left to macOS, which installs it at night on power.
@@ -31,8 +32,10 @@ setopt pipe_fail
 export PATH="${MAC_UPDATE_TEST_BIN:+$MAC_UPDATE_TEST_BIN:}$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 export LANG=en_US.UTF-8
 export HOMEBREW_NO_ASK=1 HOMEBREW_NO_ENV_HINTS=1
-export HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1  # an app that updates itself is left to itself
 export HOMEBREW_NO_UPGRADE_QUIT_CASKS=1          # brew never quits an app the owner has open
+# Homebrew lists an app that updates itself only when the version on disk is behind the cask.
+# The owner's shell may switch that off for his own `brew upgrade`; a run does not inherit it.
+unset HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS
 export TOPGRADE_SKIP_BRKC_NOTIFY=true            # a new major topgrade must not stop to be read
 
 LABEL=tech.morgunov.mac-update
@@ -213,7 +216,7 @@ trap 'exit 130' INT TERM
 log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
-typeset -a failures need_touch open_apps os_waiting upgraded adopted
+typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left left_alone
 ok_steps=0
 
 log() {
@@ -291,33 +294,45 @@ step_topgrade() {
 }
 
 step_casks() {
-  local json info token root apps app running
+  local json info token root auto apps app running
   local -a names todo
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
   names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
   (( $#names )) || { log "casks: all current"; return }
   info=$(brew info --cask --json=v2 $names 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
-  while IFS=$'\t' read -r token root apps; do
+  while IFS=$'\t' read -r token root auto apps; do
+    running=0
+    if (( scheduled )) || [[ $auto == true ]]; then
+      for app in ${(s:|:)apps}; do
+        # -a: a run started from inside an app (its terminal, its agent) must see that app too.
+        pgrep -aqf "/$app/Contents/MacOS/" && running=1
+      done
+    fi
     if (( scheduled )); then
       # A .pkg installer calls sudo, and so does replacing an app that another account owns
       # (root, a user deleted long ago); sudo here means a Touch ID dialog in the owner's face.
       for app in ${(s:|:)apps}; do
         [[ -e /Applications/$app && ! -O /Applications/$app ]] && root=true
       done
+    fi
+    if [[ $auto == true ]]; then
+      # An app that updates itself does so on its next restart. While it is open — in any run —
+      # or, unattended, where replacing it needs Touch ID, it is left to its own updater and
+      # waits for nobody.
+      (( running )) || { (( scheduled )) && [[ $root == true ]] } && { self_left+=($token); continue }
+    elif (( scheduled )); then
       [[ $root == true ]] && { need_touch+=($token); continue }
-      running=0
-      for app in ${(s:|:)apps}; do
-        pgrep -qf "/$app/Contents/MacOS/" && running=1
-      done
       (( running )) && { open_apps+=($token); continue }
     fi
     todo+=($token)
   done < <(jq -r '.casks[] | [
       .token,
       (any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) | tostring),
+      (.auto_updates == true | tostring),
       ([.artifacts[] | select(type == "object" and has("app")) | .app[]
         | if type == "string" then . else (.target // empty) end | split("/") | last] | join("|"))
     ] | @tsv' <<< $info)
+  (( $#self_left )) && log "casks: left to their own updater (open, or needing Touch ID): $self_left"
   (( $#todo )) || return 0
   log "casks: upgrading $todo"
   if run brew upgrade --cask $todo; then upgraded+=($todo); else failures+=("Homebrew, приложения: ${(j:, :)todo}"); fi
@@ -329,13 +344,18 @@ step_casks() {
 
 step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew takes it over as it stands
   # `brew install --adopt` leaves the app on disk untouched and only records it, so from then on
-  # an app that does not update itself is updated by step_casks. A cask is chosen by the app's
-  # name and proved by its bundle id: «Transfer» of Elektron is not the cask `transfer`.
-  # $STATE/adopt/<cask> holds the day an app was last looked at and not taken over.
-  local names=${HOMEBREW_CACHE:-$HOME/Library/Caches/Homebrew}/api/cask_names.txt
-  local installed owned have info app name id token verdict f
-  local -A where ids
-  [[ -r $names ]] || { log "adopt: no cask list at $names — skipped"; return }
+  # step_casks keeps it current. The cask is looked up in Homebrew's list of every cask: the
+  # one that names both the app's file and its bundle id, whatever the cask itself is called
+  # («Yandex.Telemost.app» is `yandextelemost`; «Transfer» of Elektron is not `transfer`).
+  # Homebrew adopts an app only where the cask keeps it, so a cask that installs under another
+  # name or folder is left alone — adopting it would put a second copy beside the first.
+  # What was found and not taken over is named in `mac-update status`.
+  # $STATE/adopt/<cask> holds the day Homebrew last failed to take an app over.
+  local -a lists=(${HOMEBREW_CACHE:-$HOME/Library/Caches/Homebrew}/api/internal/packages.*.jws.json(Nom))
+  local installed owned have found info app name id token verdict f
+  local -a seen
+  local -A where ids why taken
+  (( $#lists )) || { log "adopt: Homebrew's list of casks is not on disk — skipped"; return }
   installed=$(brew info --cask --json=v2 --installed 2>> $log) || { log "adopt: no list of installed casks — skipped"; return }
   have=$(jq -r '.casks[].token' <<< $installed)
   owned=$(jq -r '.casks[].artifacts[] | select(type == "object" and has("app"))
@@ -346,38 +366,56 @@ step_adopt() {  # an app installed by hand that Homebrew also has: Homebrew take
     grep -qxF -- $name <<< $owned && continue
     [[ -d $app/Contents/_MASReceipt ]] && continue   # the App Store updates its own
     id=$(defaults read $app/Contents/Info CFBundleIdentifier 2>/dev/null) || continue
-    [[ $id == com.apple.* ]] && continue
-    token=${${(L)${name:r}}// /-}
-    grep -qxF -- $token $names || continue
+    [[ -z $id || $id == com.apple.* ]] && continue
+    seen+=("$id"$'\t'"$app")
+  done
+  (( $#seen )) || { log "adopt: nothing new outside Homebrew that it has"; rm -f $STATE/adopt/*(N); return }
+  found=$(jq -r --arg seen ${(F)seen} '
+      [$seen | split("\n")[] | split("\t") | {id: .[0], path: .[1], file: (.[1] | split("/") | last | tojson)}] as $apps
+      | .payload | fromjson | .casks | to_entries[] | .key as $token | (.value | tojson) as $cask
+      | $apps[] as $app | select(($cask | contains($app.file)) and ($cask | contains($app.id)))
+      | [$token, $app.id, $app.path] | @tsv' $lists[1] 2>> $log) || { log "adopt: Homebrew's list of casks could not be read — skipped"; return }
+  while IFS=$'\t' read -r token id app; do
+    [[ -n $token ]] || continue
     grep -qxF -- $token <<< $have && continue
-    f=$STATE/adopt/$token
-    if [[ -r $f ]] && (( ($(date -j -f %F $today +%s) - $(date -j -f %F $(<$f) +%s)) / 86400 < ADOPT_RETRY_DAYS )); then continue; fi
     where[$token]=$app
     ids[$token]=$id
-  done
+  done <<< $found
+  for f in $STATE/adopt/*(N); do (( ${+where[${f:t}]} )) || rm -f $f; done   # no longer in question
   (( $#where )) || { log "adopt: nothing new outside Homebrew that it has"; return }
   info=$(brew info --cask --json=v2 ${(k)where} 2>> $log) || { log "adopt: no cask details — skipped"; return }
   for token in ${(ko)where}; do
     app=$where[$token]
-    verdict=$(jq -r --arg t $token --arg n ${app:t} --arg id $ids[$token] '.casks[] | select(.token == $t)
-      | if any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) then "installer"
-        elif ([.artifacts[] | select(type == "object" and has("app"))
-               | (.app[] | if type == "string" then . else (.target // empty) end), (.target // empty)
-               | split("/") | last] | index($n)) == null then "another app"
+    (( ${+taken[$app]} )) && continue   # one app, one cask: `foo` comes before `foo@beta`
+    verdict=$(jq -r --arg t $token --arg p $app --arg id $ids[$token] '.casks[] | select(.token == $t)
+      | [.artifacts[] | select(type == "object" and has("app")) | .target // empty] as $kept
+      | if any(.artifacts[]; type == "object" and (has("pkg") or has("installer"))) then "it has an installer"
+        elif ($kept | index($p)) == null then "Homebrew keeps it at " + ($kept | join(", "))
         elif (tojson | contains($id)) then "same"
         else "bundle id not in the cask" end' <<< $info)
     if [[ $verdict != same ]]; then
-      print $today > $STATE/adopt/$token
+      why[$app]="$token: ${verdict:-no details}"
       log "adopt: ${app:t} left alone — cask $token: ${verdict:-no details}"
+      continue
+    fi
+    f=$STATE/adopt/$token
+    if [[ -r $f ]] && (( ($(date -j -f %F $today +%s) - $(date -j -f %F $(<$f) +%s)) / 86400 < ADOPT_RETRY_DAYS )); then
+      why[$app]="$token: Homebrew could not take it over on $(<$f)"
       continue
     fi
     log "adopt: ${app:t} → cask $token"
     if run timeout -k 30 $ADOPT_LIMIT brew install --cask --adopt $token; then
       adopted+=($token)
+      taken[$app]=1
+      rm -f $f
     else
-      print $today > $STATE/adopt/$token
+      print $today > $f
+      why[$app]="$token: Homebrew could not take it over on $today"
       log "adopt: $token not taken over — next try in $ADOPT_RETRY_DAYS days"
     fi
+  done
+  for app in ${(ko)why}; do
+    (( ${+taken[$app]} )) || left_alone+=("${app:t:r} ($why[$app])")
   done
 }
 
@@ -488,7 +526,9 @@ finish() {
     else print "result: FAILED — ${(j:; :)failures}"; fi
     (( $#need_touch )) && print "waiting for Touch ID (run mac-update in a terminal): $need_touch"
     (( $#open_apps )) && print "waiting for the app to be closed: $open_apps"
+    (( $#self_left )) && print "behind, left to their own updater (open, or needing Touch ID): $self_left"
     (( $#adopted )) && print "taken under Homebrew: $adopted"
+    (( $#left_alone )) && print "in Homebrew, not taken over: ${(j:; :)left_alone}"
     (( $#os_waiting )) && print "waiting for a restart (macOS installs it at night on power): $os_waiting"
     print "last clean run: $(cat $STATE/last-clean 2>/dev/null || print never)"
     print "log: $log"
