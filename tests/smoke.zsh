@@ -633,11 +633,12 @@ check "wired: an app opened while its package was being checked is not replaced 
 # Touch ID, no days counted, no warning. Status names it.
 command rm -f $t/fix/opens-on-check
 print '{"casks":[{"name":"amneziavpn","pinned":true}]}' > $t/fix/outdated.json
-print '{"casks":[{"name":"amneziavpn","pinned":true},{"name":"garmin-express","pinned":true}]}' > $t/fix/outdated-greedy.json
+print '{"casks":[{"name":"amneziavpn","pinned":true},{"name":"garmin-express","pinned":true},{"name":"zoom","pinned":true}]}' > $t/fix/outdated-greedy.json
+print 7.1 > "$t/Applications/Open Zoom.app/Contents/CFBundleShortVersionString"   # updated itself: only its record is old
 mkdir -p $t/.local/state/mac-update/since; print "$(date -v-9d +%F) 8.0/8" > $t/.local/state/mac-update/since/lag-garmin-express
 print "$today 0 0" > $t/.local/state/mac-update/day
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
-check "pinned: not given to the helper, not waiting, not behind — named in status, the run is clean" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'pinned in Homebrew, left at their version: amneziavpn garmin-express' $t/.local/state/mac-update/last && ! grep -q '^waiting for Touch ID\|^behind' $t/.local/state/mac-update/last && jq -e '.heartbeat == true' $t/.local/state/mac-update/report.json"
+check "pinned: not given to the helper, not waiting; named in status only while behind on disk; the run is clean" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'pinned in Homebrew, left at their version: garmin-express amneziavpn' $t/.local/state/mac-update/last && ! grep -q '^waiting for Touch ID\|^behind' $t/.local/state/mac-update/last && jq -e '.heartbeat == true' $t/.local/state/mac-update/report.json"
 run_in $t >/dev/null
 check "pinned: a run from a terminal leaves them alone too" zsh -c "! grep -q 'upgrade --cask' $t/log/brew && grep -q '^pinned in Homebrew' $t/.local/state/mac-update/last"
 # A cask that also puts something in place besides its .pkg (a link to a command) is Homebrew's.
@@ -758,6 +759,22 @@ check "lost answer: with nothing changed on disk the step fails, says why, and n
 engine_back; print "5.3-r9,abc 5.2/5" > $t/.local/state/mac-update/helper/engine-dj.sent
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "lost answer: a note of another version is not taken for this one" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
+# An installer that failed and left an app whose version cannot be read: nothing is recorded. Nor
+# is a note kept once the helper has answered — what the app's own updater does later is not
+# the installer's work.
+engine_back; app $t "Engine" com.engine.dj 5.3 5
+package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-15 09:00:00 +0000"
+print 'command rm -f ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundle*Version*; STUB_INSTALLER_FAIL=1' > $t/fix/on-install
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "bad answer: an app left with no readable version is not recorded, and no note is kept" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 && ! -e $t/.local/state/mac-update/helper/engine-dj.sent ]]"
+engine_back
+package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-16 09:00:00 +0000"
+print ': nothing' > $t/fix/on-install
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "good answer: an app with no readable version is a failed step all the same" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: установщик отработал, а версию приложения после него не прочитать' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
+engine_back; app $t "Engine" com.engine.dj 5.3.1 6
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "after an answer: what the app's own updater did later is not taken for the installer's work" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
 kill $listener 2>/dev/null; wait $listener 2>/dev/null; listener=
 # Without the helper — no socket — the same casks are handled as before it existed.
 t=$work/unwired; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/

@@ -445,6 +445,9 @@ helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app
     ( print -r -- go >&$fd ) 2>/dev/null
     answer=
     IFS= read -r -t $HELPER_WAIT -u $fd answer
+    # With an answer the app is looked at right after it, and that settles it: a note left behind
+    # would credit the installer with what the app's own updater does days later.
+    [[ -n $answer ]] && rm -f $STATE/helper/$1.sent
   fi
   exec {fd}>&-
   REPLY=${answer:-the helper gave no answer}
@@ -577,10 +580,11 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
       rc=1 why=$REPLY
       # No «ok» — and the installer may have run all the same (its answer lost on the way, a
       # failure after the app was already replaced): the app says, and Homebrew's record follows it.
-      # Where its version cannot be compared with the cask's, a change on disk says the same.
+      # Where its version cannot be compared with the cask's, a change on disk says the same —
+      # but not a version that cannot be read («/»): that app may have been left half replaced.
       if (( asked )) && [[ -d $app ]]; then
         app_current $app $version; cur=$?
-        if (( cur == 0 )) || [[ $cur == 2 && $REPLY != $was ]]; then
+        if (( cur == 0 )) || [[ $cur == 2 && $REPLY != $was && $REPLY != / ]]; then
           log "casks: $token — the helper answered «$why», and the app is at $REPLY now (it was at $was): Homebrew's record is set right"
           helper_recorded
         fi
@@ -608,13 +612,16 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
         # note made then says what was on disk. Changed since — that installer did its work.
         ver= before=
         [[ -r $STATE/helper/$token.sent ]] && read -r ver before < $STATE/helper/$token.sent
-        if [[ $ver == $version && $REPLY != $before ]]; then
+        if [[ $ver == $version && $REPLY != $before && $REPLY != / ]]; then
           log "casks: $token went from $before to $REPLY when the helper ran this package before — nothing to install"
           helper_recorded
           rc=3
         else
+          rm -f $STATE/helper/$token.sent   # settled: that installer did nothing here
           REPLY="помощник уже запускал этот пакет и второй раз не запускает, а версию приложения ($REPLY) не сверить с $version — обновите его в терминале" rc=1
         fi
+      elif (( cur == 2 )) && [[ $REPLY == / ]]; then
+        REPLY="установщик отработал, а версию приложения после него не прочитать" rc=1
       elif (( cur == 2 )) && [[ $REPLY == $was ]]; then
         REPLY="версию приложения не сверить с $version, а после установщика она прежняя ($REPLY)" rc=1
       else
@@ -665,7 +672,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
 
 step_casks() {
   local json greedy info token pkg auto apps ids gone inst pkgs after version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
-  local -a names extra todo found behind known for_helper stale
+  local -a names extra todo found behind known for_helper stale pinned
   local -A by_id
   # The apps in the Applications folders that carry a bundle id the cask in hand names → `found`.
   apps_of() {
@@ -679,6 +686,13 @@ step_casks() {
     found=()
     for id in ${(s:|:)ids}; do found+=(${(f)by_id[$id]}); done
     found=(${(u)found})
+  }
+  # A pinned cask is kept at its version on purpose: no run upgrades it, the helper is not given
+  # it, and it is neither waiting nor behind. Status names it, and that is all.
+  is_pinned() {
+    (( ${pinned[(Ie)$token]} )) || return 1
+    held_back+=($token)
+    log "casks: $token is pinned in Homebrew — left at its version"
   }
   # May the cask in hand go to the root helper? It must be in the helper's allowlist, its cask
   # must do no more than run one .pkg, and it must be known which app is its: `known`, filled in
@@ -709,26 +723,21 @@ step_casks() {
   (( scheduled )) && load_helper
   json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
   names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
-  held_back=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $json)"})
+  pinned=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $json)"})
   # An app that updates itself and came from an installer (.pkg) is never in that list: Homebrew
   # reads the version on disk only where the cask is one app. The greedy list has it, by the
   # version Homebrew recorded at install — and with it every one-app cask whose record is stale
   # though the app is current, so only installer casks are taken from here.
   if greedy=$(brew outdated --cask --greedy-auto-updates --json=v2 2>> $log); then
     extra=(${(f)"$(jq -r '.casks[].name' <<< $greedy)"})
-    held_back+=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $greedy)"})
+    pinned+=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $greedy)"})
     extra=(${extra:|names})
   else
     failures+=("Homebrew: нет списка приложений с установщиком")
     listed=0   # nothing is known about them this time: the days they have been behind stay
   fi
-  # A pinned cask is kept at its version on purpose: no run upgrades it, the helper is not given
-  # it, and it is neither waiting nor behind. Status names it, and that is all.
-  held_back=(${(u)held_back})
-  names=(${names:|held_back}) extra=(${extra:|held_back})
-  (( $#held_back )) && log "casks: pinned in Homebrew, left at their version: $held_back"
   if (( ! $#names && ! $#extra )); then
-    log "casks: all current${held_back:+ but the pinned ones}"
+    log "casks: all current"
     (( listed )) && rm -f $STATE/since/lag-*(N)
     return
   fi
@@ -753,6 +762,7 @@ step_casks() {
         fi
         on_disk=$REPLY app=$found[1]
       fi
+      is_pinned && continue
       # Open is asked of every app the cask is known by: the one found, the cask's own `app`
       # and what its `uninstall` deletes from the Applications folders. A cask that names none
       # of them cannot be asked, and from a terminal it is then upgraded as if closed.
@@ -798,6 +808,7 @@ step_casks() {
       continue
     fi
     (( ${extra[(Ie)$token]} )) && continue   # in the greedy list only, and no installer: as Homebrew judged it
+    is_pinned && continue
     running=0 needs_sudo=$pkg
     if (( scheduled )) || [[ $auto == true ]]; then
       held_by ${(s:|:)apps} && running=1 holder[$token]=$REPLY
