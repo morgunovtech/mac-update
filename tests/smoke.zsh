@@ -73,6 +73,7 @@ case "$1 $2" in
     fi ;;
   "bootout system/"*) [[ -e $STUB_LOG/daemon ]] || exit 3; command rm -f $STUB_LOG/daemon ;;
   "print system/"*) [[ -e $STUB_LOG/daemon ]] ;;
+  "print gui/"*) [[ -z $STUB_NO_JOB ]] ;;
 esac'
 stub pmset "print \"Now drawing from 'AC Power'\""
 stub sw_vers 'print 27.0'
@@ -196,6 +197,11 @@ print "# mine" > $h/.config/topgrade.toml
 run_in $h install >/dev/null
 check "a second install does not reload an unchanged job" test "$(grep -c '^bootstrap ' $h/log/launchctl)" -eq "$n"
 check "a second install keeps an existing topgrade config" test "$(cat $h/.config/topgrade.toml)" = "# mine"
+# With the schedule off, status says how to switch it on — and does not do it.
+stub mac-update 'print -r -- "$*" >> $STUB_LOG/mac-update'
+out=$(STUB_NO_JOB=1 run_in $h status)
+check "status with the schedule off names the command and does not run it" eval '[[ $out == *"schedule: OFF — run \`mac-update install\` from a checkout"* && ! -e $h/log/mac-update ]]'
+command rm -f $stubs/mac-update
 run_in $h uninstall >/dev/null
 check "uninstall removes the script and the LaunchAgent" zsh -c "[[ ! -e $h/.local/bin/mac-update && ! -e $h/Library/LaunchAgents/tech.morgunov.mac-update.plist ]]"
 
@@ -623,12 +629,18 @@ package "$h/fix/image/Amnezia Setup.pkg" X7UJ388FXK notarized "2026-12-10 21:00:
 print "$today 0 0" > $t/.local/state/mac-update/day
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an app opened while its package was being checked is not replaced — the helper is called off" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'waiting for the app to be closed: amneziavpn (Amnezia.app)' $t/.local/state/mac-update/last && grep -q 'refused amneziavpn: called off' $r/Library/Logs/$label.log"
-# A cask the owner pinned in Homebrew is not the helper's to upgrade.
+# A cask the owner pinned in Homebrew is nobody's to upgrade, and it waits for nothing: no
+# Touch ID, no days counted, no warning. Status names it.
 command rm -f $t/fix/opens-on-check
-print '{"casks":[{"name":"amneziavpn","pinned":true}]}' > $t/fix/outdated.json; cp $t/fix/outdated.json $t/fix/outdated-greedy.json
+print '{"casks":[{"name":"amneziavpn","pinned":true}]}' > $t/fix/outdated.json
+print '{"casks":[{"name":"amneziavpn","pinned":true},{"name":"garmin-express","pinned":true},{"name":"zoom","pinned":true}]}' > $t/fix/outdated-greedy.json
+print 7.1 > "$t/Applications/Open Zoom.app/Contents/CFBundleShortVersionString"   # updated itself: only its record is old
+mkdir -p $t/.local/state/mac-update/since; print "$(date -v-9d +%F) 8.0/8" > $t/.local/state/mac-update/since/lag-garmin-express
 print "$today 0 0" > $t/.local/state/mac-update/day
-MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled
-check "wired: a cask pinned in Homebrew is not given to the helper" zsh -c "[[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -q 'amneziavpn is pinned in Homebrew' $t/Library/Logs/mac-update/*.log"
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "pinned: not given to the helper, not waiting; named in status only while behind on disk; the run is clean" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $h/log/installer) == $n ]] && grep -qx 'pinned in Homebrew, left at their version: garmin-express amneziavpn' $t/.local/state/mac-update/last && ! grep -q '^waiting for Touch ID\|^behind' $t/.local/state/mac-update/last && jq -e '.heartbeat == true' $t/.local/state/mac-update/report.json"
+run_in $t >/dev/null
+check "pinned: a run from a terminal leaves them alone too" zsh -c "! grep -q 'upgrade --cask' $t/log/brew && grep -q '^pinned in Homebrew' $t/.local/state/mac-update/last"
 # A cask that also puts something in place besides its .pkg (a link to a command) is Homebrew's.
 t=$work/wired-linked; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
@@ -720,6 +732,49 @@ command rm -f $t/.local/state/mac-update/helper/amneziavpn.failed; print "$today
 n=$(grep -c 'amneziavpn.pkg' $t/log/installer)
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an app already at the cask's version is sent nothing, and Homebrew's record is set right" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'amneziavpn.pkg' $t/log/installer) == $n ]] && [[ -d $t/fix/Caskroom/amneziavpn/5.1 && ! -e $t/fix/Caskroom/amneziavpn/5.0 ]] && ! grep -q '^installed by the root helper' $t/.local/state/mac-update/last"
+# The helper's answer says nothing good, yet its installer had replaced the app, and the app's
+# version cannot be compared with the cask's («5.4,abc»): what changed on disk counts. The step
+# failed, Homebrew's record follows, and the next day there is nothing left to fail.
+print '{"casks":[{"name":"engine-dj"}]}' > $t/fix/outdated.json; cp $t/fix/outdated.json $t/fix/outdated-greedy.json
+engine_back() {  # Homebrew records 5.3 again, and a new day begins
+  command rm -rf $t/fix/Caskroom/engine-dj; ( h=$t; cask engine-dj 5.3 )
+  command rm -f $t/.local/state/mac-update/helper/engine-dj{,.failed}; print "$today 0 0" > $t/.local/state/mac-update/day
+}
+jq '(.casks[] | select(.token == "engine-dj") | .version) = "5.4-r2,abc"' $t/fix/info.json > $t/fix/info.new && mv $t/fix/info.new $t/fix/info.json
+engine_back; app $t "Engine" com.engine.dj 5.3 5; command rm -f $t/.local/state/mac-update/helper/engine-dj.sent
+package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-14 09:00:00 +0000"
+print 'print 5.4 > ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundleShortVersionString; STUB_INSTALLER_FAIL=1' > $t/fix/on-install
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "lost answer: an app that changed is recorded though its version cannot be compared, the step failed" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: failed: the installer ended' $t/.local/state/mac-update/last && [[ -d '$t/fix/Caskroom/engine-dj/5.4-r2,abc' && ! -e $t/.local/state/mac-update/helper/engine-dj.sent ]]"
+# The run itself was cut off after «go»: only its note is left. The helper answers «same».
+engine_back; print "5.4-r2,abc 5.3/5" > $t/.local/state/mac-update/helper/engine-dj.sent
+n=$(grep -c 'engine-dj.pkg' $t/log/installer)
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "lost answer: after a run cut short the note tells the app was installed — recorded, clean, not run again" zsh -c "(( $rc == 0 )) && [[ \$(grep -c 'engine-dj.pkg' $t/log/installer) == $n && -d '$t/fix/Caskroom/engine-dj/5.4-r2,abc' ]] && ! grep -q '^installed by the root helper' $t/.local/state/mac-update/last"
+# Nothing on disk changed since «go»: that is a failure, and its words do not claim an installer ran now.
+engine_back; print "5.4-r2,abc 5.4/5" > $t/.local/state/mac-update/helper/engine-dj.sent
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "lost answer: with nothing changed on disk the step fails, says why, and nothing is recorded" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: помощник уже запускал этот пакет и второй раз не запускает, а версию приложения (5.4/5) не сверить' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
+# A note of another version says nothing about this one.
+engine_back; print "5.3-r9,abc 5.2/5" > $t/.local/state/mac-update/helper/engine-dj.sent
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "lost answer: a note of another version is not taken for this one" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
+# An installer that failed and left an app whose version cannot be read: nothing is recorded. Nor
+# is a note kept once the helper has answered — what the app's own updater does later is not
+# the installer's work.
+engine_back; app $t "Engine" com.engine.dj 5.3 5
+package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-15 09:00:00 +0000"
+print 'command rm -f ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundle*Version*; STUB_INSTALLER_FAIL=1' > $t/fix/on-install
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "bad answer: an app left with no readable version is not recorded, and no note is kept" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 && ! -e $t/.local/state/mac-update/helper/engine-dj.sent ]]"
+engine_back
+package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-16 09:00:00 +0000"
+print ': nothing' > $t/fix/on-install
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "good answer: an app with no readable version is a failed step all the same" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: установщик отработал, а версию приложения после него не прочитать' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
+engine_back; app $t "Engine" com.engine.dj 5.3.1 6
+MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
+check "after an answer: what the app's own updater did later is not taken for the installer's work" zsh -c "(( $rc != 0 )) && [[ -d $t/fix/Caskroom/engine-dj/5.3 ]]"
 kill $listener 2>/dev/null; wait $listener 2>/dev/null; listener=
 # Without the helper — no socket — the same casks are handled as before it existed.
 t=$work/unwired; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
