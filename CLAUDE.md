@@ -4,17 +4,19 @@ General rules for every project (branches and PRs, worktrees, no twins, repos in
 
 ## Commands
 
-- Check (what `land` runs; CI runs the first and the secret scan): `zsh -n bin/mac-update`, `zsh tests/smoke.zsh` (macOS only).
+- Check: `zsh -n bin/mac-update`, `zsh -n bin/mac-update-helper`, `zsh tests/smoke.zsh` (macOS only). CI runs the first two and the secret scan; `land` runs the first and the last.
 - State on this Mac: `mac-update status`; the day's log is in `~/Library/Logs/mac-update/`.
 - A full run started by launchd, for a check: write `<today> 0 0` into `~/.local/state/mac-update/day`, then `launchctl kickstart gui/$(id -u)/tech.morgunov.mac-update`.
 
 ## Deploy
 
-No server. launchd runs the copy in `~/.local/bin/mac-update`, never the checkout. After a merge: `git -C ~/mac-update pull`, then `~/mac-update/bin/mac-update install` — or wait: the next scheduled run pulls the checkout (on `main`, clean) and takes the new script for the run after it. Proof of a deploy: `cmp ~/mac-update/bin/mac-update ~/.local/bin/mac-update` and a clean run in `mac-update status`.
+No server. launchd runs the copy in `~/.local/bin/mac-update`, never the checkout. After a merge: `git -C ~/mac-update pull`, then `~/mac-update/bin/mac-update install` — or wait: the next scheduled run pulls the checkout (on `main`, clean) and takes the new script for the run after it. Proof of a deploy: `cmp ~/mac-update/bin/mac-update ~/.local/bin/mac-update` and a clean run in `mac-update status`. A change to `bin/mac-update-helper` or `share/helper-allowlist` reaches a Mac only when the owner runs `sudo ~/mac-update/bin/mac-update-helper install` again; `mac-update status` says when the installed helper is not the one in the checkout.
 
 ## Conventions
 
-- Nothing in a scheduled run may ask a question, open a dialog or call `sudo`. What needs the owner is reported as waiting (`need_touch`, `lagging`, `os_waiting`), not attempted.
+- Nothing in a scheduled run may ask a question, open a dialog or call `sudo`. The one thing done as root is the vendor's installer of a cask in the helper's allowlist, run by the root helper (`bin/mac-update-helper`) where the owner has installed it. Everything else that needs the owner is reported as waiting (`need_touch`, `lagging`, `os_waiting`), not attempted.
+- The helper takes nothing from the account but a cask's name and a package's bytes: no path, no command, no option. Nothing it runs or reads as policy may be writable by the account. A cask is added to `share/helper-allowlist` with the Team ID read from the vendor's installer (`pkgutil --check-signature`), never from memory or from the installed app.
+- An agent never runs `sudo` and never installs or removes the helper: `sudo ~/mac-update/bin/mac-update-helper install` is the owner's own step.
 - A step that cannot do its work adds to `failures`; something that only waits does not. A failed run reports without the «alive» mark.
 - The heartbeat address is a secret: never print it, never pass it in a command line (it goes to `curl` on stdin), never commit it.
 - `install` must stay safe to run twice: an unchanged plist is not reloaded.
