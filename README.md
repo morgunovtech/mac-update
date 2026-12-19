@@ -95,7 +95,7 @@ Optional. Create a heartbeat job in the bot (rhythm «раз в сутки») an
 ## Checks
 
 ```bash
-zsh -n bin/mac-update
+zsh -n bin/mac-update && zsh -n bin/mac-update-helper
 ```
 
 ```bash
@@ -112,6 +112,7 @@ The smoke test runs the script in a throwaway home against stand-ins for `brew`,
 | The LaunchAgent `tech.morgunov.mac-update` | each Mac, `~/Library/LaunchAgents/` and launchd | `mac-update uninstall` |
 | Logs and state | each Mac, `~/Library/Logs/mac-update/`, `~/.local/state/mac-update/` | delete both folders |
 | The starter `~/.config/topgrade.toml`, when there was none | each Mac | delete the file |
+| Silent updates switched on in apps that carry Sparkle and had no choice made (`SUAutomaticallyUpdate`, and `SUEnableAutomaticChecks` where unset, in each app's preferences) | each Mac | `defaults delete <bundle id> SUAutomaticallyUpdate` for an app; `sparkle-seen` in the state folder lists every Sparkle app looked at, switched on or not |
 | The heartbeat job and its address (a secret), when the report is on | the TofsDevOps bot; `~/.config/mac-update/tofs-heartbeat-url` | delete the job in the bot and the file |
 | The root helper, when the owner installed it: the script, the LaunchDaemon `tech.morgunov.mac-update-helper`, its folder (allowlist, the account it answers to, the date of the last package per cask, a work folder), its socket | each Mac, `/Library/PrivilegedHelperTools/tech.morgunov.mac-update-helper`, `/Library/LaunchDaemons/tech.morgunov.mac-update-helper.plist`, `/var/db/tech.morgunov.mac-update-helper/`, `/var/run/tech.morgunov.mac-update-helper.sock` | `sudo ~/mac-update/bin/mac-update-helper uninstall` |
 | The helper's log | each Mac, `/Library/Logs/tech.morgunov.mac-update-helper.log` | `sudo rm` the file |
