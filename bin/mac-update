@@ -120,7 +120,7 @@ show_status() {
   if launchctl print gui/$UID/$LABEL >/dev/null 2>&1; then
     print "schedule: on (launchd checks every hour, one full run a day)"
   else
-    print "schedule: OFF — run `mac-update install` from a checkout of the repository"
+    print "schedule: OFF — run \`mac-update install\` from a checkout of the repository"
   fi
   if [[ -e $URL_FILE ]]; then print "TofsDevOps report: on"; else print "TofsDevOps report: off (no $URL_FILE)"; fi
 }
@@ -270,6 +270,7 @@ log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
 typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
+typeset -a held_back   # casks behind that the owner pinned in Homebrew (`brew pin --cask`)
 typeset -a by_helper record_stale   # installed by the root helper; of those, where Homebrew's record stayed behind
 typeset -A helper_ok                # casks the root helper will take once their app is closed
 typeset -A lag_days    # a cask in `lagging` → the days it has been behind
@@ -414,7 +415,8 @@ helper_did() {  # $1 — a cask, $2 — a version: did the root helper install e
   [[ -r $STATE/helper/$1 && $(<$STATE/helper/$1) == $2 ]]
 }
 
-helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app|B.app»): 0 when the helper installed
+helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app|B.app»), $4 — its version and the
+  # one on disk, to be noted before the installer may start: 0 when the helper installed
   # it, REPLY — its answer; 2 — an app was opened meanwhile and the helper was called off, REPLY — the app
   # The request is one line and then the package itself, byte for byte: the helper is given no
   # path to open. When it has verified the package it says «ready» and waits for «go»; then it
@@ -437,6 +439,9 @@ helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app
       asked=0   # nothing was run
       return 2
     fi
+    # Kept in case the answer is lost: the helper will not run this package again, and where the
+    # two versions cannot be compared, only a change on disk since now tells that it was installed.
+    print -r -- $4 > $STATE/helper/$1.sent
     ( print -r -- go >&$fd ) 2>/dev/null
     answer=
     IFS= read -r -t $HELPER_WAIT -u $fd answer
@@ -520,6 +525,7 @@ one_app() {  # names of apps («Name.app») → REPLY: the only one of them in t
 
 helper_recorded() {  # the cask in hand is at its version on disk: the note of it, and Homebrew's record
   print -r -- $version > $STATE/helper/$token
+  rm -f $STATE/helper/$token.sent
   if brew_record $token $version $pkg ${inst:t} $arts; then
     log "casks: Homebrew now records $token at $version"
   else
@@ -531,7 +537,7 @@ helper_recorded() {  # the cask in hand is at its version on disk: the note of i
 helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 — its app was opened
   # meanwhile, REPLY — the app; 3 — the app was at that version already, nothing was sent;
   # otherwise REPLY says why not
-  local file pkg mnt= rc=0 name n now was cur same=0 arts sent why
+  local file pkg mnt= rc=0 name n now was cur same=0 arts sent why ver before
   run timeout -k 30 $ADOPT_LIMIT brew fetch --cask $token || { REPLY="установщик не скачался"; return 1 }
   # What was queued is what is installed: a cask that moved on while its installer was being
   # fetched waits for the next run.
@@ -565,15 +571,19 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
       log "casks: $token is already at $version on disk ($was) — nothing is sent to the helper"
       helper_recorded
       rc=3
-    elif { helper_send $token $pkg $names; sent=$?; (( sent == 2 )) }; then
+    elif { helper_send $token $pkg $names "$version $was"; sent=$?; (( sent == 2 )) }; then
       rc=2   # opened while the package was on its way: the helper was called off
     elif (( sent )); then
       rc=1 why=$REPLY
       # No «ok» — and the installer may have run all the same (its answer lost on the way, a
       # failure after the app was already replaced): the app says, and Homebrew's record follows it.
-      if (( asked )) && [[ -d $app ]] && { app_current $app $version; (( $? == 0 )) }; then
-        log "casks: $token — the helper answered «$why», and the app is at $version: Homebrew's record is set right"
-        helper_recorded
+      # Where its version cannot be compared with the cask's, a change on disk says the same.
+      if (( asked )) && [[ -d $app ]]; then
+        app_current $app $version; cur=$?
+        if (( cur == 0 )) || [[ $cur == 2 && $REPLY != $was ]]; then
+          log "casks: $token — the helper answered «$why», and the app is at $REPLY now (it was at $was): Homebrew's record is set right"
+          helper_recorded
+        fi
       fi
       REPLY=$why
     else
@@ -593,6 +603,18 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
         REPLY="помощник не запускает один пакет дважды, а приложение на $REPLY — обновите его в терминале" rc=1
       elif (( cur == 1 )); then
         REPLY="установщик отработал, а приложение осталось на $REPLY" rc=1
+      elif (( cur == 2 && same )); then
+        # Nothing was run now. The helper ran this package before, and the answer was lost: the
+        # note made then says what was on disk. Changed since — that installer did its work.
+        ver= before=
+        [[ -r $STATE/helper/$token.sent ]] && read -r ver before < $STATE/helper/$token.sent
+        if [[ $ver == $version && $REPLY != $before ]]; then
+          log "casks: $token went from $before to $REPLY when the helper ran this package before — nothing to install"
+          helper_recorded
+          rc=3
+        else
+          REPLY="помощник уже запускал этот пакет и второй раз не запускает, а версию приложения ($REPLY) не сверить с $version — обновите его в терминале" rc=1
+        fi
       elif (( cur == 2 )) && [[ $REPLY == $was ]]; then
         REPLY="версию приложения не сверить с $version, а после установщика она прежняя ($REPLY)" rc=1
       else
@@ -643,7 +665,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
 
 step_casks() {
   local json greedy info token pkg auto apps ids gone inst pkgs after version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
-  local -a names extra todo found behind known for_helper stale held_back
+  local -a names extra todo found behind known for_helper stale
   local -A by_id
   # The apps in the Applications folders that carry a bundle id the cask in hand names → `found`.
   apps_of() {
@@ -663,10 +685,6 @@ step_casks() {
   # here from the package receipts when the cask itself names none.
   helper_takes() {
     (( ${+helper_pins[$token]} )) || return 1
-    if (( ${held_back[(Ie)$token]} )); then   # `brew pin --cask`: the owner keeps it at its version
-      log "casks: $token is pinned in Homebrew — it is not given to the helper"
-      return 1
-    fi
     if [[ $inst == - ]]; then
       log "casks: $token is in the helper's allowlist, but its cask does more than run one .pkg — it waits for a terminal"
       return 1
@@ -704,8 +722,13 @@ step_casks() {
     failures+=("Homebrew: нет списка приложений с установщиком")
     listed=0   # nothing is known about them this time: the days they have been behind stay
   fi
+  # A pinned cask is kept at its version on purpose: no run upgrades it, the helper is not given
+  # it, and it is neither waiting nor behind. Status names it, and that is all.
+  held_back=(${(u)held_back})
+  names=(${names:|held_back}) extra=(${extra:|held_back})
+  (( $#held_back )) && log "casks: pinned in Homebrew, left at their version: $held_back"
   if (( ! $#names && ! $#extra )); then
-    log "casks: all current"
+    log "casks: all current${held_back:+ but the pinned ones}"
     (( listed )) && rm -f $STATE/since/lag-*(N)
     return
   fi
@@ -867,7 +890,7 @@ step_casks() {
   log "casks: upgrading $todo"
   if run brew upgrade --cask $todo; then
     upgraded+=($todo)
-    for token in $todo; do rm -f $STATE/since/lag-$token $STATE/helper/$token $STATE/helper/$token.failed; done
+    for token in $todo; do rm -f $STATE/since/lag-$token $STATE/helper/$token{,.failed,.sent}; done
   else
     # The days an app has been behind stay: it is no further on than before the try.
     failures+=("Homebrew, приложения: ${(j:, :)todo}")
@@ -1127,6 +1150,7 @@ finish() {
       print "waiting for the app to be closed: ${(j:, :)open_en}"
     fi
     (( $#self_left )) && print "behind, left to their own updater: $self_left"
+    (( $#held_back )) && print "pinned in Homebrew, left at their version: $held_back"
     if (( $#lagging )); then
       if [[ $lag_how == terminal ]]; then print "behind, their own updater did not catch up (close the app, run mac-update in a terminal): ${(j:, :)lag_en}"
       else print "behind, their own updater did not catch up (close the app, the next scheduled run upgrades it): ${(j:, :)lag_en}"; fi
