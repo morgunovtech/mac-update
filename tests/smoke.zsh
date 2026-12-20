@@ -367,7 +367,7 @@ check "adoption: with no details from Homebrew the cask is named in full" grep -
 command rm -f $s/adopt/mud; print "$today 0 0" > $s/day
 run_in $h --scheduled
 check "adoption: taken over once Homebrew can" grep -qx "taken under Homebrew: mud" $s/last
-check "adoption: what was taken over is no longer listed as left" zsh -c "! grep -q 'not taken over: Mac Update Demo' $s/last"
+check "adoption: what was taken over is no longer listed as left" zsh -c "grep -q '^in Homebrew, not taken over: ' $s/last && ! grep -q '^in Homebrew, not taken over: .*Mac Update Demo (' $s/last"
 
 # 11. The root helper, on its own: what it is asked through its socket arrives here on a pipe.
 #    It installs the vendor's own package and nothing else: the wrong Team ID, a cask outside
