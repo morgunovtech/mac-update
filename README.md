@@ -2,7 +2,7 @@
 
 A Mac that updates itself once a day with nobody at the keyboard: Homebrew formulae and casks, command-line tools, macOS updates that need no restart. It never calls `sudo` unattended, never opens a dialog, and tells a [TofsDevOps](https://github.com/morgunovtech/Tofs_DevOps_bot) heartbeat how the day went. Apps that come as an installer (`.pkg`) need root: an optional [root helper](#the-root-helper), which the owner installs once, runs the vendor's signed installer for the casks on its allowlist; without it they wait for a terminal.
 
-One zsh script and a LaunchAgent; the helper is a second script and a LaunchDaemon. Needs macOS on Apple Silicon or Intel, [Homebrew](https://brew.sh), [topgrade](https://github.com/topgrade-rs/topgrade) and `jq` (ships with macOS).
+One zsh script and a LaunchAgent; the helper is a second script and a LaunchDaemon. Needs macOS on Apple Silicon or Intel, [Homebrew](https://brew.sh), [topgrade](https://github.com/topgrade-rs/topgrade) and `jq` (ships with macOS). The helper also needs the system's own `/usr/bin/timeout`: macOS 27 has it, and where it is missing `sudo … install` refuses — a `timeout` from Homebrew does not count, since the helper runs nothing from there as root.
 
 ## Install
 
@@ -58,6 +58,8 @@ The owner runs it himself, in his terminal; no scheduled run and no agent ever d
 ```bash
 sudo ~/mac-update/bin/mac-update-helper uninstall
 ```
+
+Like `install`, it refuses while the helper is installing a package: run it again in a few minutes.
 
 **What it does.** launchd listens on `/var/run/tech.morgunov.mac-update-helper.sock`, which belongs to the account that installed the helper (mode 600), and starts the helper as root for each connection. A request is one line — `v1 <cask> <bytes>` — followed by the package itself. When the helper has verified the package it says `ready` and waits for one word, `go` or `stop` — `mac-update` uses that moment to look once more whether the app has been opened; without `go` nothing is installed. Its answer is one line. There is no path, command or option to give: the bytes land in a folder only root can read, and that copy is what is checked and then installed, so nothing can be swapped in between. It installs a package only when all of this holds:
 

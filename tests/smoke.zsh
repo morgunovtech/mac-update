@@ -487,6 +487,8 @@ refused "a second package while one is being installed" "busy with another packa
 : > $h/log/launchctl
 out=$(HOME=$h STUB_LOG=$h/log MAC_UPDATE_TEST_ROOT=$r MAC_UPDATE_TEST_BIN=$stubs zsh $helper install 2>&1); rc=$?
 check "helper install: not while a package is being installed — it says so and loads nothing" eval '(( rc )) && [[ $out == *"is installing a package right now"* ]] && ! grep -q "^bootstrap " $h/log/launchctl'
+out=$(HOME=$h STUB_LOG=$h/log MAC_UPDATE_TEST_ROOT=$r MAC_UPDATE_TEST_BIN=$stubs zsh $helper uninstall 2>&1); rc=$?
+check "helper uninstall: not while a package is being installed — it says so, stops and removes nothing" eval '(( rc )) && [[ $out == *"is installing a package right now"* ]] && ! grep -q "^bootout " $h/log/launchctl && [[ -e $r/Library/LaunchDaemons/$label.plist && -e $r/Library/PrivilegedHelperTools/$label && -d $d/work ]]'
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 package $p/newer3.pkg W5364U7YZB notarized "2026-12-10 11:00:00 +0000"
 out=$(ask $h tailscale-app $p/newer3.pkg)
