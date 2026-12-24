@@ -671,7 +671,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
 }
 
 step_casks() {
-  local json greedy info token pkg auto apps ids gone inst pkgs after version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
+  local json greedy info token pkg auto apps ids gone inst pkgs after deletes version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
   local -a names extra todo found behind known for_helper stale pinned
   local -A by_id
   # The apps in the Applications folders that carry a bundle id the cask in hand names → `found`.
@@ -742,7 +742,7 @@ step_casks() {
     return
   fi
   info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
-  while IFS=$'\t' read -r token pkg auto version inst apps ids gone pkgs after; do
+  while IFS=$'\t' read -r token pkg auto version inst apps ids gone pkgs after deletes; do
     if [[ $auto == true && $pkg == true ]]; then
       # Its app is the one in the Applications folders whose bundle id the cask names as the
       # app to quit. Homebrew's record goes stale once the app updates itself, so the version
@@ -819,6 +819,15 @@ step_casks() {
       for app in ${(s:|:)apps}; do
         [[ -e /Applications/$app && ! -O /Applications/$app ]] && needs_sudo=true
       done
+      # Homebrew removes what the cask's `uninstall` deletes with sudo, whoever owns it, and an
+      # upgrade runs that step too; a path that is not there costs nothing. Only `*` is a
+      # pattern here, the rest of the path is plain text.
+      for f in ${(s:|:)deletes}; do
+        f=${f/#(\~|\$HOME)\//$HOME/}
+        f=${${(b)f}//\\\*/\*}
+        found=($~f(N))
+        (( $#found )) && needs_sudo=true
+      done
     fi
     if [[ $auto == true ]]; then
       # An app that updates itself does so on its next restart, so it waits for nobody. It is
@@ -882,7 +891,9 @@ step_casks() {
       "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
         | .pkgutil | .. | strings | select(test("^[A-Za-z0-9._-]+$"))] | unique | join("|")),
       "|" + ([.artifacts[] | select(type == "object" and has("postflight_steps")) | .postflight_steps[]? | .steps[]?
-        | objects | .name | strings] | unique | join("|"))
+        | objects | .name | strings] | unique | join("|")),
+      "|" + ([.artifacts[] | select(type == "object" and has("uninstall")) | .uninstall[]? | objects
+        | .delete | .. | strings] | unique | join("|"))
     ] | @tsv' <<< $info)
   if (( listed )); then
     for f in $STATE/since/lag-*(N); do (( ${behind[(Ie)${${f:t}#lag-}]} )) || rm -f $f; done   # caught up

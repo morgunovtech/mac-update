@@ -234,6 +234,22 @@ run_in $t >/dev/null
 check "from a terminal: the ordinary open app and the installer one are upgraded too" grep -qx "upgrade --cask closed-self pkg-self plain open-plain" $t/log/brew
 check "from a terminal: an open app is still left to its own updater" grep -qx "behind, left to their own updater: open-self open-odd" $t/.local/state/mac-update/last
 
+# 8a. Homebrew deletes the files of a cask's `uninstall` with sudo, so a cask that has such a file
+#     on disk waits for a terminal; one whose files are not there is upgraded like any other.
+h=$work/deletes; mkdir -p $h/fix "$h/Applications/Mail (Old) Uninstaller.app" $h/Library/Glob-1
+print '{"casks":[{"name":"has-file"},{"name":"has-glob"},{"name":"no-file"}]}' > $h/fix/outdated.json
+jq -n --arg h $h '{casks: [
+  {token: "has-file", artifacts: [{uninstall: [{delete: "~/Applications/Mail (Old) Uninstaller.app"}]}, {app: ["Has File.app"]}]},
+  {token: "has-glob", artifacts: [{uninstall: [{delete: ["/nonexistent/x", "\($h)/Library/Glob-*"]}]}, {app: ["Has Glob.app"]}]},
+  {token: "no-file",  artifacts: [{uninstall: [{delete: ["~/Applications/Gone (1).app", "~/Library/None-*"]}]}, {app: ["No File.app"]}]}]}' > $h/fix/info.json
+run_in $h --scheduled; rc=$?
+check "uninstall deletes: the wait is not a failure" test $rc -eq 0
+check "uninstall deletes: only the cask with nothing to delete is upgraded" grep -qx "upgrade --cask no-file" $h/log/brew
+check "uninstall deletes: the others wait for a terminal" grep -q "^waiting for Touch ID.*has-file has-glob" $h/.local/state/mac-update/last
+t=$work/deletes-terminal; mkdir -p $t; cp -R $h/fix $t/fix
+run_in $t >/dev/null
+check "uninstall deletes: from a terminal all are upgraded" grep -qx "upgrade --cask has-file has-glob no-file" $t/log/brew
+
 # 9. An app that updates itself and came from an installer. Homebrew lists it only in the greedy
 #    list, by the version it recorded: the version on disk decides where the cask names the
 #    app's bundle id. Unattended it is never upgraded; it is reported once it has been behind
