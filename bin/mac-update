@@ -671,8 +671,8 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
 }
 
 step_casks() {
-  local json greedy info token pkg auto apps ids gone inst pkgs after deletes version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1
-  local -a names extra todo found behind known for_helper stale pinned
+  local json greedy info token pkg auto apps ids gone inst pkgs after deletes version app id running needs_sudo d f on_disk first was vs scanned=0 listed=1 raw
+  local -a names extra todo found behind known for_helper stale pinned made failed still
   local -A by_id
   # The apps in the Applications folders that carry a bundle id the cask in hand names → `found`.
   apps_of() {
@@ -911,12 +911,32 @@ step_casks() {
   (( $#todo )) || return 0
   log "casks: upgrading $todo"
   if run brew upgrade --cask $todo; then
-    upgraded+=($todo)
-    for token in $todo; do rm -f $STATE/since/lag-$token $STATE/helper/$token{,.failed,.sent}; done
+    made=($todo)
   else
+    # One app that fails fails the whole command, and the others are upgraded all the same. The
+    # ones that did not make it are still in Homebrew's list, or are not installed any more.
+    # Where the list cannot be had nothing is known: the whole batch is named, as it was given.
+    failed=($todo)
+    if greedy=$(brew outdated --cask --greedy-auto-updates --json=v2 2>> $log) \
+        && raw=$(jq -er '.casks | map(.name) | join("\n")' <<< $greedy 2>> $log); then
+      still=(${(f)raw}) failed=()
+      for token in $todo; do
+        if (( ${still[(Ie)$token]} )) || ! brew list --cask --versions $token >/dev/null 2>> $log; then
+          failed+=($token)
+        else
+          made+=($token)
+        fi
+      done
+    fi
     # The days an app has been behind stay: it is no further on than before the try.
-    failures+=("Homebrew, приложения: ${(j:, :)todo}")
+    if (( $#failed )); then
+      failures+=("Homebrew, приложения: ${(j:, :)failed}")
+    else
+      failures+=("Homebrew, приложения: обновлены, но команда закончилась ошибкой")
+    fi
   fi
+  upgraded+=($made)
+  for token in $made; do rm -f $STATE/since/lag-$token $STATE/helper/$token{,.failed,.sent}; done
 }
 
 # Homebrew falls back to sudo when macOS refuses it a change to an app; unattended that is a
