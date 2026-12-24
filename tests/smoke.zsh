@@ -30,11 +30,15 @@ case "$*" in
     [[ -z $STUB_GREEDY_FAIL ]] || exit 1
     cat $STUB_FIX/outdated-greedy.json 2>/dev/null || cat $STUB_FIX/outdated.json 2>/dev/null || print "{\"casks\":[]}" ;;
   "info --cask --json=v2 --installed") cat $STUB_FIX/installed.json 2>/dev/null || print "{\"casks\":[]}" ;;
-  "upgrade --cask "*) [[ -z $STUB_UPGRADE_FAIL ]] ;;
+  "upgrade --cask "*)
+    # Of a batch some fail and the others are upgraded: the list Homebrew gives from then on.
+    [[ -n $STUB_UPGRADE_LEFT ]] && print -r -- "$STUB_UPGRADE_LEFT" > $STUB_FIX/outdated-greedy.json
+    [[ -z $STUB_UPGRADE_FAIL ]] ;;
   "fetch --cask "*) [[ -z $STUB_FETCH_FAIL ]] && : > $STUB_LOG/fetched ;;
   "--cache --cask "*) print -r -- $STUB_FIX/downloads/$3.*(N[1]) ;;
   "--caskroom") print -r -- $STUB_FIX/Caskroom ;;
   "list --cask --versions "*)
+    [[ -n $STUB_UNINSTALLED && $4 == $STUB_UNINSTALLED ]] && exit 1
     if [[ -n $STUB_RECORD_STUCK ]]; then print -r -- "$4 $STUB_RECORD_STUCK"   # Homebrew reads its record some other way
     else for d in $STUB_FIX/Caskroom/$4/.metadata/*(N/); do print -r -- "$4 ${d:t}"; done; fi ;;
   "info --cask --json=v2 "*) [[ -z $STUB_INFO_FAIL ]] || exit 1; shift 3; jq --args ".casks |= map(select(.token as \$t | \$ARGS.positional | index(\$t)))" "$@" < $STUB_FIX/info.json ;;
@@ -318,6 +322,21 @@ check "installer, from a terminal: the open ones are left to their own updater" 
 check "installer, from a terminal: a failed upgrade keeps the days it has been behind" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old 8.0.0.0/8000000"
 run_in $t >/dev/null
 check "installer, from a terminal: a good upgrade ends the count" zsh -c "[[ ! -e $t/.local/state/mac-update/since/lag-lag-behind && ! -e $t/.local/state/mac-update/since/lag-lag-unknown ]]"
+# One app of a batch fails: it alone is named, the others are upgraded and their count ends.
+last=.local/state/mac-update/last
+batch() {  # name, then VAR=value… → a fresh home $t, a run from a terminal
+  t=$work/batch-$1; mkdir -p $t/.local/state/mac-update; cp -R $h/fix $h/Applications $t/; cp -R $s/since $t/.local/state/mac-update/
+  ( export STUB_UPGRADE_FAIL=1 "${@:2}"; run_in $t >/dev/null )
+}
+batch one 'STUB_UPGRADE_LEFT={"casks":[{"name":"lag-behind"},{"name":"lag-open"}]}'
+check "a batch: only the app that failed is named" grep -qx "result: FAILED — Homebrew, приложения: lag-behind" $t/$last
+check "a batch: the failed one keeps its days, the upgraded one does not" zsh -c "[[ -e $t/.local/state/mac-update/since/lag-lag-behind && ! -e $t/.local/state/mac-update/since/lag-lag-unknown ]]"
+batch gone 'STUB_UPGRADE_LEFT={"casks":[]}' STUB_UNINSTALLED=plain
+check "a batch: an app that is not installed any more has failed" grep -qx "result: FAILED — Homebrew, приложения: plain" $t/$last
+batch none 'STUB_UPGRADE_LEFT={"casks":[]}'
+check "a batch: all upgraded, the command failed all the same" grep -qx "result: FAILED — Homebrew, приложения: обновлены, но команда закончилась ошибкой" $t/$last
+batch nolist 'STUB_UPGRADE_LEFT=not a list'
+check "a batch: no list to tell by — the whole batch is named" grep -qx "result: FAILED — Homebrew, приложения: plain, lag-behind, lag-unknown" $t/$last
 # Homebrew gives no greedy list: the step says so, the ordinary cask is still upgraded.
 t=$work/installer-nolist; mkdir -p $t/.local/state/mac-update/since; cp -R $h/fix $t/
 print "$old 8.0.0.0/8000000" > $t/.local/state/mac-update/since/lag-lag-behind
