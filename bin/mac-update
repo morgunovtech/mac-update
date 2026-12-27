@@ -18,11 +18,12 @@
 # A run: topgrade (Homebrew formulae, uv, Claude Code, gh extensions and the rest of
 # ~/.config/topgrade.toml) → Homebrew casks, an app that updates itself included once the
 # version on disk is behind and the app is closed → apps installed by hand that Homebrew
-# also has are taken under it as they stand → macOS updates that need no restart → silent
+# also has are taken under it as they stand → menu-bar apps from Setapp, which Setapp never
+# updates while they are open, closed for the minute their update takes → macOS updates that need no restart → silent
 # self-update switched on in every app that carries Sparkle. Nothing here calls sudo
 # unattended: a cask installed from a .pkg waits for `mac-update` in a terminal (one whose app
 # updates itself is given a few days to do so first), and a macOS update that restarts the Mac
-# is left to macOS, which installs it at night on power.
+# needs the owner's password: macOS gets two days to install it overnight, then the report asks for the restart.
 #
 # With the root helper installed (`sudo bin/mac-update-helper install`, the owner's own step;
 # see that file) a cask from a .pkg does not wait: a scheduled run downloads the installer and
@@ -61,7 +62,7 @@ MAX_TRIES=3            # full runs a day while a step keeps failing
 TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
 TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
 LAG_DAYS=5             # an app from an installer gets this long to update itself, then it is too
-RESTART_DAYS=14        # so is a macOS update waiting for a restart
+RESTART_DAYS=2         # so is a macOS update waiting for a restart
 ADOPT_LIMIT=1200       # seconds for Homebrew to fetch one app it takes over
 ADOPT_RETRY_DAYS=7     # an app Homebrew could not take over is looked at again this often
 # The root helper (bin/mac-update-helper): its socket, its allowlist and its log. Root's own
@@ -72,6 +73,30 @@ HELPER_LIST=${MAC_UPDATE_TEST_ROOT:-}/var/db/$HELPER_LABEL/allowlist
 HELPER_LOG=${MAC_UPDATE_TEST_ROOT:-}/Library/Logs/$HELPER_LABEL.log
 HELPER_BIN=${MAC_UPDATE_TEST_ROOT:-}/Library/PrivilegedHelperTools/$HELPER_LABEL
 HELPER_WAIT=2880       # seconds for the helper's answer: it takes the package, checks it, runs it
+SETAPP_APPS=${MAC_UPDATE_TEST_ROOT:-}/Applications/Setapp
+SETAPP_AGENT=${MAC_UPDATE_TEST_ROOT:-}/Applications/Setapp.app/Contents/Library/LaunchServices/Setapp.app/Contents/MacOS/SetappAgent
+SETAPP_CLOSED=$STATE/setapp-closed   # apps asked to quit and not seen open again, one path a line
+SETAPP_LIMIT=1800      # seconds for all of Setapp's updates of one run
+SETAPP_PAUSE=${MAC_UPDATE_TEST_ROOT:+0}; : ${SETAPP_PAUSE:=1}   # between two looks at an app that closes or opens
+# Asks one app (its path) to quit, as its own Quit does, if it lives in the menu bar and has no window
+# but its icon there (layer 25; a panel dropped from the icon is taller). A window on another desktop,
+# minimised or hidden counts as open. Says «asked», or why it did not.
+QUIT_QUIET='ObjC.import("AppKit"); ObjC.import("CoreGraphics");
+function run(argv) {
+  const all = $.NSWorkspace.sharedWorkspace.runningApplications, found = [];
+  for (let i = 0; i < all.count; i++) {
+    const a = all.objectAtIndex(i), url = a.bundleURL;
+    if (url && url.js && url.path.js === argv[0]) found.push(a);
+  }
+  if (found.length !== 1) return "not one running copy";
+  if (Number(found[0].activationPolicy) !== 1) return "not a menu-bar app";
+  const windows = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, 0)));
+  if (!Array.isArray(windows) || !windows.length) return "the windows cannot be seen";
+  const icon = w => w.kCGWindowLayer === 25 && (w.kCGWindowBounds.Height <= 60 || !w.kCGWindowIsOnscreen);
+  const seen = w => w.kCGWindowAlpha > 0 && w.kCGWindowBounds.Width > 1 && w.kCGWindowBounds.Height > 1;
+  if (windows.some(w => w.kCGWindowOwnerPID === found[0].processIdentifier && seen(w) && !icon(w))) return "a window is open";
+  return found[0].terminate ? "asked" : "refused";
+}'
 typeset -A helper_pins # a cask the helper installs for → the Team ID pinned for it
 typeset -a helper_undated  # in its allowlist, and not served yet: it keeps no date for the cask
 
@@ -234,6 +259,34 @@ day= tries=0 clean=0
 [[ -r $STATE/day ]] && read -r day tries clean < $STATE/day
 [[ $day == $today ]] || { tries=0; clean=0 }
 
+is_open() {  # $1 — «Name.app»: is it running?
+  # pgrep reads a regular expression and the name is plain text («C++ (Beta).app»), so every
+  # sign in it is escaped. -a: a run started from inside an app (its terminal, its agent)
+  # must see that app too.
+  setopt local_options extended_glob
+  pgrep -aqf "/${1//(#m)[^[:alnum:] _-]/\\$MATCH}/Contents/MacOS/"
+}
+
+setapp_closed() {  # add|drop, an app: the list of apps asked to quit and not seen open again
+  local -a list
+  [[ -r $SETAPP_CLOSED ]] && list=(${(f)"$(<$SETAPP_CLOSED)"})
+  list=(${list:#$2})
+  [[ $1 == add ]] && list+=($2)
+  if (( $#list )); then print -rl -- $list > $SETAPP_CLOSED; else rm -f $SETAPP_CLOSED; fi
+}
+
+setapp_reopen() {  # [drop] — opens what step_setapp closed and a run did not live to open, or what
+  # closed only after the run had stopped waiting for it. At the end of a run one still open
+  # stays on the list; the next call, an hour later, takes it off («drop»).
+  local app
+  [[ -r $SETAPP_CLOSED ]] || return 0
+  for app in ${(f)"$(<$SETAPP_CLOSED)"}; do
+    if is_open ${app:t}; then [[ ${1:-} == drop ]] && setapp_closed drop $app
+    elif [[ -d $app ]]; then open -g $app >/dev/null 2>&1
+    else setapp_closed drop $app; fi
+  done
+}
+
 online() {  # right after a wake the network takes a few seconds
   local n
   for n in 1 2 3; do
@@ -250,6 +303,9 @@ battery_ok() {  # on battery below 30 % the run waits for the charger
   pct=$(print -r -- $b | grep -Eo '[0-9]+%' | head -1 | tr -d '%')
   (( ${pct:-100} >= 30 ))
 }
+
+# Every call looks, the hourly ones that leave at once too — but not while a run has the app closed.
+[[ -r $SETAPP_CLOSED ]] && ! kill -0 $(cat $STATE/lock/pid 2>/dev/null) 2>/dev/null && setapp_reopen drop
 
 if (( scheduled )); then
   (( clean )) && exit 0
@@ -269,15 +325,17 @@ if ! mkdir $STATE/lock 2>/dev/null; then
   mkdir $STATE/lock || exit 1
 fi
 print $$ > $STATE/lock/pid
-trap 'rm -rf $STATE/lock' EXIT
-trap 'exit 130' INT TERM
+trap 'setapp_reopen; rm -rf $STATE/lock' EXIT
+trap 'exit 130' INT TERM HUP
 
 log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
 typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
+os_known=0   # the list of macOS updates was read
 typeset -a held_back   # casks behind that the owner pinned in Homebrew (`brew pin --cask`)
 typeset -a by_helper record_stale   # installed by the root helper; of those, where Homebrew's record stayed behind
+typeset -a by_setapp setapp_open       # updated by Setapp while step_setapp held them closed; still open
 typeset -A helper_ok                # casks the root helper will take once their app is closed
 typeset -A lag_days    # a cask in `lagging` → the days it has been behind
 typeset -A holder      # a cask that waits for its app to be closed → that app
@@ -360,14 +418,6 @@ step_topgrade() {
     esac
   done
   (( rc == 0 || $#failures )) || failures+=("topgrade завершился с кодом $rc")
-}
-
-is_open() {  # $1 — «Name.app»: is it running?
-  # pgrep reads a regular expression and the name is plain text («C++ (Beta).app»), so every
-  # sign in it is escaped. -a: a run started from inside an app (its terminal, its agent)
-  # must see that app too.
-  setopt local_options extended_glob
-  pgrep -aqf "/${1//(#m)[^[:alnum:] _-]/\\$MATCH}/Contents/MacOS/"
 }
 
 app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version or past it, 1 behind, 2 cannot tell
@@ -1075,16 +1125,103 @@ step_app_store() {  # mas needs root, so only from a terminal; unattended the Ap
   run sudo mas upgrade --accurate || failures+=("App Store (mas)")
 }
 
+setapp_ask() {  # $1 — a tool of Setapp's agent (the coprocess), $2 — its arguments, $3 — seconds to wait
+  # REPLY — the answer: the tool's result, or its message when it refused (then the status is 1).
+  local line
+  (( setapp_id++ ))
+  jq -nc --arg t $1 --argjson a "$2" --argjson id $setapp_id \
+    '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: $t, arguments: $a}}' >&p 2>/dev/null \
+    || { REPLY="its agent is gone"; return 1 }
+  while IFS= read -r -t $3 -p line; do
+    [[ $(jq -r '.id // empty' <<< $line 2>/dev/null) == $setapp_id ]] || continue
+    REPLY=$(jq -r '.error.message // .result.content[0].text // "an answer without text"' <<< $line)
+    jq -e '.result and (.result.isError | not)' <<< $line >/dev/null
+    return
+  done
+  REPLY="no answer in $3 s"
+  return 1
+}
+
+step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu-bar app never gets its update
+  # Which apps wait is read in Setapp's own log: its agent looks every half an hour and writes why
+  # it leaves an app alone. Only an app that lives in the menu bar and shows no window is
+  # closed, for as long as the update takes, and opened again whatever came of it. An app with a
+  # window, or an ordinary one (Craft), stays the owner's to close; then Setapp updates it.
+  local app id name was now line state i
+  local -a logs waiting
+  [[ -x $SETAPP_AGENT ]] || return 0
+  logs=($HOME/Library/Logs/Setapp/com.setapp\ *.log(Nm-2On))   # by name, which is by date: the newest last
+  logs=(${(Oa)logs})
+  (( $#logs )) || return 0
+  for app in $SETAPP_APPS/*.app(N); do
+    id=$(defaults read $app/Contents/Info CFBundleIdentifier 2>/dev/null) || continue
+    line=$(cat $logs | grep -aF "Finish checking instance update conditions: app($id) " | tail -1)
+    [[ $line == *'since it is running'* ]] && is_open ${app:t} && waiting+=($app)
+  done
+  (( $#waiting )) || return 0
+
+  setopt local_options local_traps
+  trap '' PIPE   # an agent that went away must not take the run with it
+  local setapp_id=0 list
+  coproc timeout -k 5 $SETAPP_LIMIT $SETAPP_AGENT --mcp-stdio 2>/dev/null
+  local agent=$!
+  {
+    print -p -r -- '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mac-update","version":"1"}}}' 2>/dev/null
+    print -p -r -- '{"jsonrpc":"2.0","method":"notifications/initialized"}' 2>/dev/null
+    if ! setapp_ask list_available_apps '{}' 60; then
+      log "setapp: no list of its apps — $REPLY"; failures+=("Setapp не ответил"); return
+    fi
+    list=$REPLY
+    if ! jq -e '.apps | type == "array"' <<< $list >/dev/null 2>&1; then
+      log "setapp: its list of apps cannot be read"; failures+=("Setapp: непонятный ответ"); return
+    fi
+    for app in $waiting; do
+      name=${app:t:r}
+      id=$(jq -r --arg n $name '[.apps[]? | select(.name == $n and .access.has_access) | .app_id] | if length == 1 then .[0] else empty end' <<< $list 2>/dev/null)
+      [[ -n $id ]] || { setapp_open+=($name); log "setapp: $name is not in Setapp's list of installed apps — left alone"; continue }
+      was=$(defaults read $app/Contents/Info CFBundleShortVersionString 2>/dev/null)
+      setapp_closed add $app   # from here on the app is opened again even if the run is stopped
+      state=$(osascript -l JavaScript -e $QUIT_QUIET $app 2>> $log)
+      if [[ $state != asked ]]; then
+        setapp_closed drop $app
+        setapp_open+=($name); log "setapp: $name waits to be closed (${state:-could not be looked at})"; continue
+      fi
+      for i in {1..20}; do is_open ${app:t} || break; sleep $SETAPP_PAUSE; done
+      if is_open ${app:t}; then
+        # It may still close later: it stays on the list, and is opened then.
+        setapp_open+=($name); log "setapp: $name has not closed yet — not updated"; continue
+      fi
+      if setapp_ask update_app "{\"app_id\":\"$id\"}" 600; then
+        now=$(defaults read $app/Contents/Info CFBundleShortVersionString 2>/dev/null)
+        if [[ $now != $was ]]; then
+          by_setapp+=("$name $was → $now"); log "setapp: $name $was → $now"
+        else
+          log "setapp: $name stays at $was — Setapp has nothing newer"
+        fi
+      else
+        log "setapp: $name was not updated — $REPLY"; failures+=("Setapp: не обновилось $name")
+      fi
+      open -g $app >> $log 2>&1
+      for i in {1..20}; do is_open ${app:t} && break; sleep $SETAPP_PAUSE; done
+      if is_open ${app:t}; then setapp_closed drop $app
+      else log "setapp: $name did not open again"; failures+=("Setapp: $name не открылось снова"); fi
+    done
+  } always {
+    kill $agent 2>/dev/null
+  }
+}
+
 step_system() {
   local list line label= title
-  list=$(softwareupdate --list 2>&1) || { failures+=("macOS: softwareupdate не ответил"); return }
+  list=$(softwareupdate --list 2>&1) || { print -r -- $list >> $log; failures+=("macOS: softwareupdate не ответил"); return }
   print -r -- $list >> $log
+  os_known=1
   for line in ${(f)list}; do
     if [[ $line == '* Label: '* ]]; then
       label=${line#\* Label: }
     elif [[ $line == *Title:* && -n $label ]]; then
       if [[ $line == *'Action: restart'* ]]; then
-        title=${${line#*Title: }%%,*}
+        title=${${${line#*Title: }%%,*}//\//-}   # it names a file in since/
         os_waiting+=($title)
       else
         log "system: installing $label"
@@ -1126,7 +1263,7 @@ report() {
 }
 
 finish() {
-  local mark=true d os text t lag_how= helped=
+  local mark=true d n os text t lag_how= helped=
   local -a lag_en lag_ru open_en
   (( tries++ ))
   clean=1
@@ -1173,17 +1310,26 @@ finish() {
   fi
 
   os=$(sw_vers -productVersion)
+  # The days are counted for each update by its name; one no longer offered is forgotten, but only
+  # when the list was read: a failed look at it must not start the count anew.
+  if (( os_known )); then
+    for t in $STATE/since/restart*(N); do
+      (( ${os_waiting[(Ie)${${t:t}#restart-}]} )) || rm -f $t
+    done
+  fi
   if (( $#os_waiting )); then
-    d=$(days_since restart)
+    d=0
+    for t in $os_waiting; do n=$(days_since "restart-$t"); (( n > d )) && d=$n; done
     text="${(j:, :)os_waiting} ждёт перезагрузки $d дн."
     if (( d >= RESTART_DAYS )); then
-      item "macOS $os" warning "$text: Системные настройки → Обновление ПО"; mark=false
+      item "macOS $os" warning "$text: Системные настройки → Основные → Обновление ПО"; mark=false
     else
-      item "macOS $os" ok "$text — встанет сама ночью на зарядке"
+      item "macOS $os" ok "$text — если macOS не поставит сама, напомню"
     fi
-  else
-    rm -f $STATE/since/restart
+  elif (( os_known )); then
     item "macOS $os" ok "обновлений нет"
+  else
+    item "macOS $os" warning "проверить обновления не удалось"
   fi
 
   {
@@ -1197,6 +1343,8 @@ finish() {
       for t in $open_apps; do open_en+=("$t${holder[$t]:+ (${holder[$t]})}"); done
       print "waiting for the app to be closed: ${(j:, :)open_en}"
     fi
+    (( $#by_setapp )) && print "updated by Setapp: ${(j:, :)by_setapp}"
+    (( $#setapp_open )) && print "Setapp updates it once it is closed: ${(j:, :)setapp_open}"
     (( $#self_left )) && print "behind, left to their own updater: $self_left"
     (( $#held_back )) && print "pinned in Homebrew, left at their version: $held_back"
     if (( $#lagging )); then
@@ -1205,7 +1353,7 @@ finish() {
     fi
     (( $#adopted )) && print "taken under Homebrew: $adopted"
     (( $#left_alone )) && print "in Homebrew, not taken over: ${(j:; :)left_alone}"
-    (( $#os_waiting )) && print "waiting for a restart (macOS installs it at night on power): $os_waiting"
+    (( $#os_waiting )) && print "waiting for a restart, $d d (System Settings → General → Software Update): ${(j:, :)os_waiting}"
     print "last clean run: $(cat $STATE/last-clean 2>/dev/null || print never)"
     print "log: $log"
   } > $STATE/last
@@ -1220,6 +1368,7 @@ step_topgrade
 step_casks
 step_adopt
 step_app_store
+step_setapp
 step_system
 step_sparkle
 finish
