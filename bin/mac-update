@@ -23,7 +23,7 @@
 # self-update switched on in every app that carries Sparkle. Nothing here calls sudo
 # unattended: a cask installed from a .pkg waits for `mac-update` in a terminal (one whose app
 # updates itself is given a few days to do so first), and a macOS update that restarts the Mac
-# is left to macOS, which installs it at night on power.
+# needs the owner's password: macOS gets two days to install it overnight, then the report asks for the restart.
 #
 # With the root helper installed (`sudo bin/mac-update-helper install`, the owner's own step;
 # see that file) a cask from a .pkg does not wait: a scheduled run downloads the installer and
@@ -62,7 +62,7 @@ MAX_TRIES=3            # full runs a day while a step keeps failing
 TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
 TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
 LAG_DAYS=5             # an app from an installer gets this long to update itself, then it is too
-RESTART_DAYS=14        # so is a macOS update waiting for a restart
+RESTART_DAYS=2         # so is a macOS update waiting for a restart
 ADOPT_LIMIT=1200       # seconds for Homebrew to fetch one app it takes over
 ADOPT_RETRY_DAYS=7     # an app Homebrew could not take over is looked at again this often
 # The root helper (bin/mac-update-helper): its socket, its allowlist and its log. Root's own
@@ -1312,9 +1312,9 @@ finish() {
     d=$(days_since restart)
     text="${(j:, :)os_waiting} ждёт перезагрузки $d дн."
     if (( d >= RESTART_DAYS )); then
-      item "macOS $os" warning "$text: Системные настройки → Обновление ПО"; mark=false
+      item "macOS $os" warning "$text: Системные настройки → Основные → Обновление ПО"; mark=false
     else
-      item "macOS $os" ok "$text — встанет сама ночью на зарядке"
+      item "macOS $os" ok "$text — если macOS не поставит сама, напомню"
     fi
   else
     rm -f $STATE/since/restart
@@ -1342,7 +1342,7 @@ finish() {
     fi
     (( $#adopted )) && print "taken under Homebrew: $adopted"
     (( $#left_alone )) && print "in Homebrew, not taken over: ${(j:; :)left_alone}"
-    (( $#os_waiting )) && print "waiting for a restart (macOS installs it at night on power): $os_waiting"
+    (( $#os_waiting )) && print "waiting for a restart, $d d (System Settings → General → Software Update): ${(j:, :)os_waiting}"
     print "last clean run: $(cat $STATE/last-clean 2>/dev/null || print never)"
     print "log: $log"
   } > $STATE/last

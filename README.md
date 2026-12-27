@@ -42,7 +42,7 @@ launchd calls `mac-update --scheduled` every hour at :07 and on wake. The script
 | Setapp apps | Setapp, once the app is closed. A menu-bar app is never closed (Swish starts at login), so its update would wait for ever: when Setapp's log says an app waits only because it is running, `mac-update` asks it to quit, has Setapp's own agent update it (`SetappAgent --mcp-stdio`) and opens it again, whatever came of the update. An app that a run did not live to open again, or that closed late, is opened by the next hourly call. Only an app that lives in the menu bar and has no window — another desktop, minimised and hidden included — is closed; any other stays the owner's to close and is named in `mac-update status` | yes |
 | App Store apps | the App Store; `mas` needs root, so it runs only from a terminal | yes |
 | macOS updates that need no restart | `softwareupdate --install` | yes |
-| macOS updates that restart the Mac | macOS itself, at night on power | yes, when the Mac sleeps on power; brought up after 14 days |
+| macOS updates that restart the Mac | macOS itself, if it finds a night to do it; otherwise the owner: a restart needs the password | not to be counted on: listed in `mac-update status` from the first day, brought up — without the «alive» mark — after 2 days |
 
 A scheduled run sets `HOMEBREW_NO_SUDO`: Homebrew falls back to `sudo` when it cannot change an app, and unattended that is a password dialog.
 

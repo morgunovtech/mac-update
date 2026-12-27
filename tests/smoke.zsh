@@ -49,7 +49,8 @@ stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
 print "── 12:00:00 - Summary ──────"
 if [[ -n $STUB_TOPGRADE_FAIL ]]; then print "Brew: OK"; print "uv: FAILED"; exit 1; fi
 print "Brew: OK"; print "tldr: OK"'
-stub softwareupdate 'print "Software Update Tool"; print "No new software available."'
+stub softwareupdate 'print -r -- "$*" >> $STUB_LOG/softwareupdate; print "Software Update Tool"
+cat $STUB_FIX/softwareupdate 2>/dev/null || print "No new software available."'
 stub curl 'print -r -- "$*" >> $STUB_LOG/curl
 if [[ "$*" == *"-K -"* ]]; then cat > $STUB_LOG/curl-stdin; print -n 200; fi'
 stub defaults '# A stand-in app answers from files in its Contents: Contents/CFBundleIdentifier and so on.
@@ -916,6 +917,20 @@ setapp_fresh; STUB_OPEN_FAIL=1 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc
 check "setapp: an app that does not open again is a failed step" zsh -c "(( $rc != 0 )) && grep -q 'Setapp: Quiet не открылось снова' $last"
 setapp_fresh; : > $fix/agent-dies; MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 check "setapp: an agent that dies closes nothing, and the run goes on to its report" zsh -c "(( $rc != 0 )) && [[ ! -e $h/log/quit ]] && grep -q '^result: FAILED — Setapp не ответил' $last"
+
+# 14. A macOS update that restarts the Mac: never installed by a run, reported after two days.
+command rm -rf $h/log $h/.local $fix/running/*(N) $fix/agent-dies; mkdir -p $h/log
+print '* Label: macOS 27.3.1-26C91\n\tTitle: macOS 27.3.1, Version: 27.3.1, Size: 6300000KiB, Recommended: YES, Action: restart, ' > $fix/softwareupdate
+s=$h/.local/state/mac-update
+run_in $h --scheduled; rc=$?
+check "restart: the first day the run is clean, status names the update" zsh -c "(( $rc == 0 )) && jq -e '.heartbeat == true' $s/report.json && grep -q '^waiting for a restart, 0 d .*: macOS 27.3.1$' $s/last"
+command rm $s/day; print "$(date -v-1d +%F)" > $s/since/restart; run_in $h --scheduled
+check "restart: a day later it is still no warning" jq -e '.heartbeat == true and all(.items[]; .level == "ok")' $s/report.json
+command rm $s/day; print "$(date -v-2d +%F)" > $s/since/restart; run_in $h --scheduled
+check "restart: after two days the report asks for it, whole and without the mark" jq -e '.heartbeat == false and any(.items[]; .level == "warning" and (.text | endswith("macOS 27.3.1 ждёт перезагрузки 2 дн.: Системные настройки → Основные → Обновление ПО")))' $s/report.json
+check "restart: a run never installs it" zsh -c "! grep -q -- --install $h/log/softwareupdate"
+command rm $fix/softwareupdate $s/day; run_in $h --scheduled
+check "restart: once it is installed the count is forgotten" zsh -c "[[ ! -e $s/since/restart ]] && jq -e '.heartbeat == true' $s/report.json"
 
 print
 if (( fails )); then print "$fails check(s) failed"; exit 1; fi
