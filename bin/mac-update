@@ -142,7 +142,7 @@ post() {  # $1 — a report file; REPLY says what became of it
 }
 
 install() {
-  local repo=${SELF:h:h} new
+  local repo=${SELF:h:h} new n refused
   mkdir -p ${BIN:h} ${PLIST:h} $STATE $LOGS $HOME/.config/mac-update
   if [[ $SELF != $BIN ]]; then
     cp $SELF $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN || { print -u2 "could not write $BIN"; exit 1 }
@@ -192,7 +192,13 @@ PLIST_END
   else
     mv -f $new $PLIST && chmod 644 $PLIST
     launchctl bootout gui/$UID/$LABEL 2>/dev/null
-    launchctl bootstrap gui/$UID $PLIST || { print -u2 "launchd did not take $PLIST"; exit 1 }
+    # bootout returns before the job is gone, and bootstrap is refused until it is.
+    for n in {1..20}; do
+      refused=$(launchctl bootstrap gui/$UID $PLIST 2>&1) && { refused=; break }
+      refused=${refused:-no reason given}
+      sleep 0.5
+    done
+    [[ -z $refused ]] || { print -u2 "$refused"; print -u2 "launchd did not take $PLIST"; exit 1 }
     print "LaunchAgent: $PLIST, loaded"
   fi
   show_status

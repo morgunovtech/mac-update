@@ -77,6 +77,10 @@ case "$1 $2" in
     fi ;;
   "bootout system/"*) [[ -e $STUB_LOG/daemon ]] || exit 3; command rm -f $STUB_LOG/daemon ;;
   "print system/"*) [[ -e $STUB_LOG/daemon ]] ;;
+  # A bootstrap is refused as many times as $STUB_LOG/refusals says, as while the old job is going.
+  "bootstrap gui/"*) left=$(cat $STUB_LOG/refusals 2>/dev/null)
+    (( ${left:-0} )) && { print $(( left - 1 )) > $STUB_LOG/refusals; print -u2 "Bootstrap failed: 5: Input/output error"; exit 5 }
+    exit 0 ;;
   "print gui/"*) [[ -z $STUB_NO_JOB ]] ;;
 esac'
 stub pmset "print \"Now drawing from 'AC Power'\""
@@ -206,6 +210,16 @@ stub mac-update 'print -r -- "$*" >> $STUB_LOG/mac-update'
 out=$(STUB_NO_JOB=1 run_in $h status)
 check "status with the schedule off names the command and does not run it" eval '[[ $out == *"schedule: OFF — run \`mac-update install\` from a checkout"* && ! -e $h/log/mac-update ]]'
 command rm -f $stubs/mac-update
+# launchd refuses a job while the old one is still going: install tries again, and says so when it never takes it.
+stub sleep 'print -r -- "$*" >> $STUB_LOG/sleep'
+h=$work/refused-twice; mkdir -p $h/log; print 2 > $h/log/refusals
+out=$(STUB_NO_JOB=1 run_in $h install 2>&1); rc=$?
+check "install: refused twice, launchd takes the job the third time" eval '(( rc == 0 )) && [[ $out == *"LaunchAgent: "*", loaded"* && $out != *"Bootstrap failed"* && $(grep -c "^bootstrap " $h/log/launchctl) == 3 && $(grep -c "^0.5$" $h/log/sleep) == 2 ]]'
+h=$work/refused-always; mkdir -p $h/log; print 999 > $h/log/refusals
+out=$(STUB_NO_JOB=1 run_in $h install 2>&1); rc=$?
+check "install: always refused, it gives up after 20 tries, gives launchd's reason and fails" eval '(( rc == 1 )) && [[ $out == *"Bootstrap failed: 5"*"launchd did not take "* && $out != *", loaded"* && $(grep -c "^bootstrap " $h/log/launchctl) == 20 ]]'
+command rm -f $stubs/sleep
+h=$work/install
 run_in $h uninstall >/dev/null
 check "uninstall removes the script and the LaunchAgent" zsh -c "[[ ! -e $h/.local/bin/mac-update && ! -e $h/Library/LaunchAgents/tech.morgunov.mac-update.plist ]]"
 
