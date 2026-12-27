@@ -63,6 +63,7 @@ case "$*" in
 esac'
 # An app named in $STUB_FIX/opens-late is opened once Homebrew has fetched an installer.
 stub pgrep 'print -r -- "$*" >> $STUB_LOG/pgrep; [[ "$*" == *"/Open "* ]] && exit 0
+for f in $STUB_FIX/running/*(N); do [[ "$*" == *"/${f:t}"* ]] && exit 0; done
 [[ -r $STUB_FIX/opens-late && -e $STUB_LOG/fetched && "$*" == *"/$(<$STUB_FIX/opens-late)"* ]] \
   || [[ -r $STUB_FIX/opens-on-check && -n $MAC_UPDATE_TEST_ROOT && -e $MAC_UPDATE_TEST_ROOT/assessed && "$*" == *"/$(<$STUB_FIX/opens-on-check)"* ]]'
 # The system domain (the helper's daemon) is remembered: loaded after bootstrap, gone after bootout.
@@ -83,6 +84,12 @@ case "$1 $2" in
     exit 0 ;;
   "print gui/"*) [[ -z $STUB_NO_JOB ]] ;;
 esac'
+# The app asked to quit: $STUB_FIX/looks/<app> is what the look at it says («asked» and it closes).
+stub osascript 'n=${${@[-1]}:t:r}; print -r -- "$n" >> $STUB_LOG/quit
+look=$(cat "$STUB_FIX/looks/$n" 2>/dev/null || print asked)
+[[ $look == asked && ! -e $STUB_FIX/will-not-close ]] && command rm -f "$STUB_FIX/running/$n"
+print -r -- "$look"'
+stub open 'n=${${@[-1]}:t:r}; print -r -- "$*" >> $STUB_LOG/open; [[ -n $STUB_OPEN_FAIL ]] || : > "$STUB_FIX/running/$n"'
 stub pmset "print \"Now drawing from 'AC Power'\""
 stub sw_vers 'print 27.0'
 stub git 'exit 1'
@@ -837,6 +844,66 @@ MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "without the helper: installer casks wait as before, and the run is clean" zsh -c "(( $rc == 0 )) && grep -qx 'waiting for Touch ID (run mac-update in a terminal): amneziavpn stranger' $t/.local/state/mac-update/last && grep -qx 'behind, left to their own updater: zoom' $t/.local/state/mac-update/last && ! grep -q 'fetch --cask' $t/log/brew"
 out=$(MAC_UPDATE_TEST_ROOT=$r run_in $t status)
 check "without the helper: status says it is not installed, and how to install it" eval '[[ $out == *"root helper: not installed"*"sudo "*"/bin/mac-update-helper install"* ]]'
+
+# 13. Setapp does not update an app that is open. One in the menu bar with no window is closed for
+# the update and opened again; one with a window, or up to date, is not touched.
+h=$work/setapp; r=$h/root; fix=$h/fix
+mkdir -p $fix/running $fix/looks $h/log $h/Library/Logs/Setapp
+agent=$r/Applications/Setapp.app/Contents/Library/LaunchServices/Setapp.app/Contents/MacOS/SetappAgent
+mkdir -p ${agent:h}
+for n in Quiet Busy Current Shut; do
+  mkdir -p $r/Applications/Setapp/$n.app/Contents
+  print com.example.${(L)n}-setapp > $r/Applications/Setapp/$n.app/Contents/CFBundleIdentifier
+done
+setapp_log() {  # app, why it was left alone → a line of Setapp's log
+  print -r -- "2026/12/27 17:43:57:086     [com.setapp.agent] Finish checking instance update conditions: app(com.example.$1-setapp) will not be updated since $2 "
+}
+{
+  setapp_log current "it is running"; setapp_log quiet "is up to date"
+  setapp_log quiet "it is running"; setapp_log busy "it is running"; setapp_log shut "it is running"
+  setapp_log current "is up to date"
+} > "$h/Library/Logs/Setapp/com.setapp 2026-12-27--09-23-50-664.log"
+# The stand-in agent refuses an open app, as Setapp's does, and speaks out of turn once.
+cat > $agent <<'EOF'
+#!/bin/zsh
+apps=${0:h:h:h:h:h:h:h:h}/Setapp
+[[ -e $STUB_FIX/agent-dies ]] && exit 1
+say() { jq -nc --argjson id $1 --arg t "$2" --argjson e $3 '{jsonrpc: "2.0", id: $id, result: {content: [{type: "text", text: $t}], isError: $e}}' }
+while IFS= read -r line; do
+  id=$(jq -r '.id // empty' <<< $line); [[ -n $id ]] || continue
+  case $(jq -r '.params.name // .method' <<< $line) in
+    initialize) print -r -- '{"jsonrpc":"2.0","id":0,"result":{}}' ;;
+    list_available_apps) print -r -- '{"jsonrpc":"2.0","method":"notifications/message"}'
+      say $id '{"apps":[{"name":"Quiet","app_id":"id-Quiet","access":{"has_access":true}},{"name":"Busy","app_id":"id-Busy","access":{"has_access":true}}]}' false ;;
+    update_app) n=$(jq -r '.params.arguments.app_id' <<< $line); n=${n#id-}
+      print -r -- $n >> $STUB_LOG/setapp-updates
+      if [[ -e $STUB_FIX/running/$n ]]; then say $id "$n is open" true
+      elif [[ -e $STUB_FIX/update-fails ]]; then say $id "no space left" true
+      else print 1.13.4 > $apps/$n.app/Contents/CFBundleShortVersionString; say $id '{"updated":true}' false; fi ;;
+  esac
+done
+EOF
+chmod +x $agent
+setapp_fresh() {
+  command rm -rf $h/log $h/.local $fix/running/*(N) $fix/agent-dies $fix/update-fails $fix/will-not-close; mkdir -p $h/log
+  : > $fix/running/Quiet; : > $fix/running/Busy; : > $fix/running/Current
+  print "a window is open" > $fix/looks/Busy
+  for n in Quiet Busy Current Shut; do print 1.13.3 > $r/Applications/Setapp/$n.app/Contents/CFBundleShortVersionString; done
+}
+last=$h/.local/state/mac-update/last
+setapp_fresh; MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "setapp: a menu-bar app is closed, updated and opened again, and the run is clean" zsh -c "(( $rc == 0 )) && [[ \$(<$h/log/setapp-updates) == Quiet && -e $fix/running/Quiet ]] && grep -qx 'updated by Setapp: Quiet 1.13.3 → 1.13.4' $last"
+check "setapp: it is opened in the background, once" test "$(cat $h/log/open)" = "-g $r/Applications/Setapp/Quiet.app"
+check "setapp: an app with a window stays open and is named" zsh -c "[[ -e $fix/running/Busy ]] && grep -qx 'Setapp updates it once it is closed: Busy' $last"
+check "setapp: an app that is up to date, or already closed, is not even asked" zsh -c "[[ \$(sort $h/log/quit | tr '\n' ' ') == 'Busy Quiet ' ]]"
+setapp_fresh; : > $fix/update-fails; MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "setapp: a failed update is a failed step, and the app is opened again" zsh -c "(( $rc != 0 )) && [[ -e $fix/running/Quiet ]] && grep -q '^result: FAILED — Setapp: не обновилось Quiet' $last"
+setapp_fresh; : > $fix/will-not-close; MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "setapp: an app that does not close is left alone" zsh -c "(( $rc == 0 )) && [[ ! -e $h/log/setapp-updates && ! -e $h/log/open ]] && grep -q '^Setapp updates it once it is closed: .*Quiet' $last"
+setapp_fresh; STUB_OPEN_FAIL=1 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "setapp: an app that does not open again is a failed step" zsh -c "(( $rc != 0 )) && grep -q 'Setapp: Quiet не открылось снова' $last"
+setapp_fresh; : > $fix/agent-dies; MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
+check "setapp: an agent that dies closes nothing, and the run goes on to its report" zsh -c "(( $rc != 0 )) && [[ ! -e $h/log/quit ]] && grep -q '^result: FAILED — Setapp не ответил' $last"
 
 print
 if (( fails )); then print "$fails check(s) failed"; exit 1; fi
