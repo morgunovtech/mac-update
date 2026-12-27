@@ -332,6 +332,7 @@ log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
 typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
+os_known=0   # the list of macOS updates was read
 typeset -a held_back   # casks behind that the owner pinned in Homebrew (`brew pin --cask`)
 typeset -a by_helper record_stale   # installed by the root helper; of those, where Homebrew's record stayed behind
 typeset -a by_setapp setapp_open       # updated by Setapp while step_setapp held them closed; still open
@@ -1212,14 +1213,15 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
 
 step_system() {
   local list line label= title
-  list=$(softwareupdate --list 2>&1) || { failures+=("macOS: softwareupdate не ответил"); return }
+  list=$(softwareupdate --list 2>&1) || { print -r -- $list >> $log; failures+=("macOS: softwareupdate не ответил"); return }
   print -r -- $list >> $log
+  os_known=1
   for line in ${(f)list}; do
     if [[ $line == '* Label: '* ]]; then
       label=${line#\* Label: }
     elif [[ $line == *Title:* && -n $label ]]; then
       if [[ $line == *'Action: restart'* ]]; then
-        title=${${line#*Title: }%%,*}
+        title=${${${line#*Title: }%%,*}//\//-}   # it names a file in since/
         os_waiting+=($title)
       else
         log "system: installing $label"
@@ -1261,7 +1263,7 @@ report() {
 }
 
 finish() {
-  local mark=true d os text t lag_how= helped=
+  local mark=true d n os text t lag_how= helped=
   local -a lag_en lag_ru open_en
   (( tries++ ))
   clean=1
@@ -1308,17 +1310,26 @@ finish() {
   fi
 
   os=$(sw_vers -productVersion)
+  # The days are counted for each update by its name; one no longer offered is forgotten, but only
+  # when the list was read: a failed look at it must not start the count anew.
+  if (( os_known )); then
+    for t in $STATE/since/restart*(N); do
+      (( ${os_waiting[(Ie)${${t:t}#restart-}]} )) || rm -f $t
+    done
+  fi
   if (( $#os_waiting )); then
-    d=$(days_since restart)
+    d=0
+    for t in $os_waiting; do n=$(days_since "restart-$t"); (( n > d )) && d=$n; done
     text="${(j:, :)os_waiting} ждёт перезагрузки $d дн."
     if (( d >= RESTART_DAYS )); then
       item "macOS $os" warning "$text: Системные настройки → Основные → Обновление ПО"; mark=false
     else
       item "macOS $os" ok "$text — если macOS не поставит сама, напомню"
     fi
-  else
-    rm -f $STATE/since/restart
+  elif (( os_known )); then
     item "macOS $os" ok "обновлений нет"
+  else
+    item "macOS $os" warning "проверить обновления не удалось"
   fi
 
   {
