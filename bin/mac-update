@@ -75,10 +75,12 @@ HELPER_BIN=${MAC_UPDATE_TEST_ROOT:-}/Library/PrivilegedHelperTools/$HELPER_LABEL
 HELPER_WAIT=2880       # seconds for the helper's answer: it takes the package, checks it, runs it
 SETAPP_APPS=${MAC_UPDATE_TEST_ROOT:-}/Applications/Setapp
 SETAPP_AGENT=${MAC_UPDATE_TEST_ROOT:-}/Applications/Setapp.app/Contents/Library/LaunchServices/Setapp.app/Contents/MacOS/SetappAgent
+SETAPP_CLOSED=$STATE/setapp-closed   # apps asked to quit and not seen open again, one path a line
 SETAPP_LIMIT=1800      # seconds for all of Setapp's updates of one run
 SETAPP_PAUSE=${MAC_UPDATE_TEST_ROOT:+0}; : ${SETAPP_PAUSE:=1}   # between two looks at an app that closes or opens
-# Asks one app (its path) to quit, as its own Quit does, if it lives in the menu bar and has nothing
-# on screen but its icon there (layer 25). Says «asked», or why it did not.
+# Asks one app (its path) to quit, as its own Quit does, if it lives in the menu bar and has no window
+# but its icon there (layer 25; a panel dropped from the icon is taller). A window on another desktop,
+# minimised or hidden counts as open. Says «asked», or why it did not.
 QUIT_QUIET='ObjC.import("AppKit"); ObjC.import("CoreGraphics");
 function run(argv) {
   const all = $.NSWorkspace.sharedWorkspace.runningApplications, found = [];
@@ -88,9 +90,11 @@ function run(argv) {
   }
   if (found.length !== 1) return "not one running copy";
   if (Number(found[0].activationPolicy) !== 1) return "not a menu-bar app";
-  const windows = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)));
+  const windows = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, 0)));
   if (!Array.isArray(windows) || !windows.length) return "the windows cannot be seen";
-  if (windows.some(w => w.kCGWindowOwnerPID === found[0].processIdentifier && w.kCGWindowLayer !== 25)) return "a window is open";
+  const icon = w => w.kCGWindowLayer === 25 && (w.kCGWindowBounds.Height <= 60 || !w.kCGWindowIsOnscreen);
+  const seen = w => w.kCGWindowAlpha > 0 && w.kCGWindowBounds.Width > 1 && w.kCGWindowBounds.Height > 1;
+  if (windows.some(w => w.kCGWindowOwnerPID === found[0].processIdentifier && seen(w) && !icon(w))) return "a window is open";
   return found[0].terminate ? "asked" : "refused";
 }'
 typeset -A helper_pins # a cask the helper installs for → the Team ID pinned for it
@@ -255,6 +259,34 @@ day= tries=0 clean=0
 [[ -r $STATE/day ]] && read -r day tries clean < $STATE/day
 [[ $day == $today ]] || { tries=0; clean=0 }
 
+is_open() {  # $1 — «Name.app»: is it running?
+  # pgrep reads a regular expression and the name is plain text («C++ (Beta).app»), so every
+  # sign in it is escaped. -a: a run started from inside an app (its terminal, its agent)
+  # must see that app too.
+  setopt local_options extended_glob
+  pgrep -aqf "/${1//(#m)[^[:alnum:] _-]/\\$MATCH}/Contents/MacOS/"
+}
+
+setapp_closed() {  # add|drop, an app: the list of apps asked to quit and not seen open again
+  local -a list
+  [[ -r $SETAPP_CLOSED ]] && list=(${(f)"$(<$SETAPP_CLOSED)"})
+  list=(${list:#$2})
+  [[ $1 == add ]] && list+=($2)
+  if (( $#list )); then print -rl -- $list > $SETAPP_CLOSED; else rm -f $SETAPP_CLOSED; fi
+}
+
+setapp_reopen() {  # [drop] — opens what step_setapp closed and a run did not live to open, or what
+  # closed only after the run had stopped waiting for it. At the end of a run one still open
+  # stays on the list; the next call, an hour later, takes it off («drop»).
+  local app
+  [[ -r $SETAPP_CLOSED ]] || return 0
+  for app in ${(f)"$(<$SETAPP_CLOSED)"}; do
+    if is_open ${app:t}; then [[ ${1:-} == drop ]] && setapp_closed drop $app
+    elif [[ -d $app ]]; then open -g $app >/dev/null 2>&1
+    else setapp_closed drop $app; fi
+  done
+}
+
 online() {  # right after a wake the network takes a few seconds
   local n
   for n in 1 2 3; do
@@ -271,6 +303,9 @@ battery_ok() {  # on battery below 30 % the run waits for the charger
   pct=$(print -r -- $b | grep -Eo '[0-9]+%' | head -1 | tr -d '%')
   (( ${pct:-100} >= 30 ))
 }
+
+# Every call looks, the hourly ones that leave at once too — but not while a run has the app closed.
+[[ -r $SETAPP_CLOSED ]] && ! kill -0 $(cat $STATE/lock/pid 2>/dev/null) 2>/dev/null && setapp_reopen drop
 
 if (( scheduled )); then
   (( clean )) && exit 0
@@ -290,9 +325,8 @@ if ! mkdir $STATE/lock 2>/dev/null; then
   mkdir $STATE/lock || exit 1
 fi
 print $$ > $STATE/lock/pid
-reopen=   # an app step_setapp has closed and not opened again yet
-trap '[[ -n $reopen ]] && open -g $reopen; rm -rf $STATE/lock' EXIT
-trap 'exit 130' INT TERM
+trap 'setapp_reopen; rm -rf $STATE/lock' EXIT
+trap 'exit 130' INT TERM HUP
 
 log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
@@ -383,14 +417,6 @@ step_topgrade() {
     esac
   done
   (( rc == 0 || $#failures )) || failures+=("topgrade завершился с кодом $rc")
-}
-
-is_open() {  # $1 — «Name.app»: is it running?
-  # pgrep reads a regular expression and the name is plain text («C++ (Beta).app»), so every
-  # sign in it is escaped. -a: a run started from inside an app (its terminal, its agent)
-  # must see that app too.
-  setopt local_options extended_glob
-  pgrep -aqf "/${1//(#m)[^[:alnum:] _-]/\\$MATCH}/Contents/MacOS/"
 }
 
 app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version or past it, 1 behind, 2 cannot tell
@@ -1145,21 +1171,24 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
       log "setapp: no list of its apps — $REPLY"; failures+=("Setapp не ответил"); return
     fi
     list=$REPLY
+    if ! jq -e '.apps | type == "array"' <<< $list >/dev/null 2>&1; then
+      log "setapp: its list of apps cannot be read"; failures+=("Setapp: непонятный ответ"); return
+    fi
     for app in $waiting; do
       name=${app:t:r}
       id=$(jq -r --arg n $name '[.apps[]? | select(.name == $n and .access.has_access) | .app_id] | if length == 1 then .[0] else empty end' <<< $list 2>/dev/null)
-      [[ -n $id ]] || { log "setapp: $name is not in Setapp's list of installed apps — left alone"; continue }
+      [[ -n $id ]] || { setapp_open+=($name); log "setapp: $name is not in Setapp's list of installed apps — left alone"; continue }
       was=$(defaults read $app/Contents/Info CFBundleShortVersionString 2>/dev/null)
-      reopen=$app   # from here on the app is opened again even if the run is stopped
+      setapp_closed add $app   # from here on the app is opened again even if the run is stopped
       state=$(osascript -l JavaScript -e $QUIT_QUIET $app 2>> $log)
       if [[ $state != asked ]]; then
-        reopen=
+        setapp_closed drop $app
         setapp_open+=($name); log "setapp: $name waits to be closed (${state:-could not be looked at})"; continue
       fi
       for i in {1..20}; do is_open ${app:t} || break; sleep $SETAPP_PAUSE; done
       if is_open ${app:t}; then
-        reopen=
-        setapp_open+=($name); log "setapp: $name did not close — left alone"; continue
+        # It may still close later: it stays on the list, and is opened then.
+        setapp_open+=($name); log "setapp: $name has not closed yet — not updated"; continue
       fi
       if setapp_ask update_app "{\"app_id\":\"$id\"}" 600; then
         now=$(defaults read $app/Contents/Info CFBundleShortVersionString 2>/dev/null)
@@ -1172,9 +1201,9 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
         log "setapp: $name was not updated — $REPLY"; failures+=("Setapp: не обновилось $name")
       fi
       open -g $app >> $log 2>&1
-      reopen=
       for i in {1..20}; do is_open ${app:t} && break; sleep $SETAPP_PAUSE; done
-      is_open ${app:t} || { log "setapp: $name did not open again"; failures+=("Setapp: $name не открылось снова") }
+      if is_open ${app:t}; then setapp_closed drop $app
+      else log "setapp: $name did not open again"; failures+=("Setapp: $name не открылось снова"); fi
     done
   } always {
     kill $agent 2>/dev/null
