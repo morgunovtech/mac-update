@@ -19,6 +19,8 @@ No server. launchd runs the copy in `~/.local/bin/mac-update`, never the checkou
 - An agent never runs `sudo` and never installs or removes the helper: `sudo ~/mac-update/bin/mac-update-helper install` is the owner's own step.
 - A step that cannot do its work adds to `failures`; something that only waits does not. A failed run reports without the «alive» mark.
 - The heartbeat address is a secret: never print it, never pass it in a command line (it goes to `curl` on stdin), never commit it.
+- Every text that reaches the report or the reasons in `status` has two languages: `$(words "по-русски" "in English")`, on one line; the smoke test fails on a Russian text without its English pair. English is the default, `~/.config/mac-update/lang` with `ru` gives Russian (this Mac's choice).
+- README.md and README.ru.md say the same; the rules of a run and of the helper in detail are in `docs/how-it-works.md`, English only.
 - `install` must stay safe to run twice: an unchanged plist is not reloaded.
 - The owner's own `~/.config/topgrade.toml` lives in his dotfiles; `share/topgrade.toml` is only the starter for a Mac that has none. A step that needs a password belongs in its `disable` list.
 

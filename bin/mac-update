@@ -55,9 +55,16 @@ SELF=${0:A}
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/mac-update
 LOGS=$HOME/Library/Logs/mac-update
 URL_FILE=$HOME/.config/mac-update/tofs-heartbeat-url
-# Only a heartbeat address of the TofsDevOps deployment is ever requested: the file picks the
-# job and its token, never where the report goes.
-URL_RE='^https://devops-bot-production\.up\.railway\.app/api/heartbeat/[A-Za-z0-9_-]{1,128}/[A-Za-z0-9._-]{1,64}$'
+# Your own deployment of TofsDevOps: the file names the host, the token and the job. Only https,
+# only an address of this shape, no login in it; anything else is not requested.
+URL_RE='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/api/heartbeat/[A-Za-z0-9_-]{1,128}/[A-Za-z0-9._-]{1,64}$'
+# The language of the report and of the reasons in `mac-update status`: English, or Russian when
+# this file says «ru».
+LANG_FILE=$HOME/.config/mac-update/lang
+in_russian=0
+[[ -r $LANG_FILE && ${$(<$LANG_FILE)//[[:space:]]/} == ru ]] && in_russian=1
+words() { if (( in_russian )); then print -r -- "$1"; else print -r -- "$2"; fi }  # the same words, Russian then English
+
 MAX_TRIES=3            # full runs a day while a step keeps failing
 TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
 TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
@@ -147,7 +154,7 @@ show_status() {
   else
     print "schedule: OFF — run \`mac-update install\` from a checkout of the repository"
   fi
-  if [[ -e $URL_FILE ]]; then print "TofsDevOps report: on"; else print "TofsDevOps report: off (no $URL_FILE)"; fi
+  if [[ -e $URL_FILE ]]; then print "TofsDevOps report: on, in $(words Russian English)"; else print "TofsDevOps report: off (no $URL_FILE)"; fi
 }
 [[ ${1:-} == status ]] && { show_status; exit 0 }
 
@@ -238,8 +245,9 @@ uninstall() {
 
 drill() {  # what the bot shows and says when a run fails — without failing one
   mkdir -p $STATE
-  jq -n '{title: "💻 Обновления Mac", heartbeat: false, items: [{name: "Учебная тревога", level: "warning",
-    text: "так выглядит сбой прогона · настоящий отчёт вернёт mac-update resend"}]}' > $STATE/drill.json
+  jq -n --arg title "$(words "💻 Обновления Mac" "💻 Mac updates")" --arg name "$(words "Учебная тревога" "Drill")" \
+    --arg text "$(words "так выглядит сбой прогона · настоящий отчёт вернёт mac-update resend" "this is what a failed run looks like · mac-update resend puts the real report back")" \
+    '{title: $title, heartbeat: false, items: [{name: $name, level: "warning", text: $text}]}' > $STATE/drill.json
   post $STATE/drill.json
   print "drill report: $REPLY"
 }
@@ -387,14 +395,14 @@ self_update() {  # the checkout this copy was installed from: pull it, take a ne
 step_topgrade() {
   local out=$STATE/topgrade.out rc check text line
   if ! command -v topgrade >/dev/null; then
-    failures+=("topgrade не установлен"); return
+    failures+=("$(words "topgrade не установлен" "topgrade is not installed")"); return
   fi
   # A config topgrade cannot read makes it fall back to its defaults — sudo, the App Store,
   # every step — without failing. Refuse to run on that.
   check=$(topgrade --dry-run --only tldr </dev/null 2>&1)
   if [[ $check == *'Failed to deserialize'* ]]; then
     print -r -- $check >> $log
-    failures+=("topgrade не читает ~/.config/topgrade.toml — прогон отменён"); return
+    failures+=("$(words "topgrade не читает ~/.config/topgrade.toml — прогон отменён" "topgrade cannot read ~/.config/topgrade.toml — the run is called off")"); return
   fi
   if (( scheduled )); then
     timeout -k 30 $TOPGRADE_LIMIT topgrade --no-ask-retry </dev/null > $out 2>&1
@@ -406,10 +414,10 @@ step_topgrade() {
   text=$(sed $'s/\e\\[[0-9;]*[A-Za-z]//g' $out)
   print -r -- $text >> $log
   if (( rc == 124 )); then
-    failures+=("topgrade не уложился в $(( TOPGRADE_LIMIT / 60 )) мин"); return
+    failures+=("$(words "topgrade не уложился в $(( TOPGRADE_LIMIT / 60 )) мин" "topgrade was not done in $(( TOPGRADE_LIMIT / 60 )) min")"); return
   fi
   if [[ $text != *' - Summary '* ]]; then
-    failures+=("topgrade остановился до итога (код $rc)"); return
+    failures+=("$(words "topgrade остановился до итога (код $rc)" "topgrade stopped before its summary (code $rc)")"); return
   fi
   for line in ${(f)${text##* - Summary }}; do
     case $line in
@@ -417,7 +425,7 @@ step_topgrade() {
       *': FAILED'*) failures+=("${line%%: FAILED*}") ;;
     esac
   done
-  (( rc == 0 || $#failures )) || failures+=("topgrade завершился с кодом $rc")
+  (( rc == 0 || $#failures )) || failures+=("$(words "topgrade завершился с кодом $rc" "topgrade ended with code $rc")")
 }
 
 app_current() {  # $1 — an app, $2 — its cask's version: 0 at that version or past it, 1 behind, 2 cannot tell
@@ -589,7 +597,7 @@ helper_recorded() {  # the cask in hand is at its version on disk: the note of i
     log "casks: Homebrew now records $token at $version"
   else
     log "casks: $token is at $version on disk, Homebrew's record did not follow"
-    failures+=("$token обновлён, а Homebrew помнит прежнюю версию")
+    failures+=("$(words "$token обновлён, а Homebrew помнит прежнюю версию" "$token is upgraded, Homebrew still records the version before")")
   fi
 }
 
@@ -597,29 +605,29 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
   # meanwhile, REPLY — the app; 3 — the app was at that version already, nothing was sent;
   # otherwise REPLY says why not
   local file pkg mnt= rc=0 name n now was cur same=0 arts sent why ver before
-  run timeout -k 30 $ADOPT_LIMIT brew fetch --cask $token || { REPLY="установщик не скачался"; return 1 }
+  run timeout -k 30 $ADOPT_LIMIT brew fetch --cask $token || { REPLY="$(words "установщик не скачался" "the installer was not downloaded")"; return 1 }
   # What was queued is what is installed: a cask that moved on while its installer was being
   # fetched waits for the next run.
   # Taken with it: how to uninstall this very version, for Homebrew's receipt.
   now=$(brew info --cask --json=v2 $token 2>> $log | jq -c --arg t $token '.casks[] | select(.token == $t)
     | {v: (.version | tostring), a: [.artifacts[] | objects | select(has("uninstall") or has("zap"))]}' 2>> $log)
-  [[ -n $now && $(jq -r .v <<< $now) == $version ]] || { REPLY="версия в Homebrew сменилась, пока шла загрузка, — в следующий запуск"; return 1 }
+  [[ -n $now && $(jq -r .v <<< $now) == $version ]] || { REPLY="$(words "версия в Homebrew сменилась, пока шла загрузка, — в следующий запуск" "Homebrew moved to another version during the download — next run")"; return 1 }
   arts=$(jq -c .a <<< $now)
   file=$(brew --cache --cask $token 2>> $log)
-  [[ -f $file ]] || { REPLY="Homebrew не сказал, где лежит установщик"; return 1 }
+  [[ -f $file ]] || { REPLY="$(words "Homebrew не сказал, где лежит установщик" "Homebrew did not say where the installer is")"; return 1 }
   case ${file:l} in
     *.pkg) pkg=${file:A} ;;
     *.dmg)
-      mnt=$(mktemp -d) || { REPLY="нет временной папки"; return 1 }
+      mnt=$(mktemp -d) || { REPLY="$(words "нет временной папки" "no temporary folder")"; return 1 }
       if ! run timeout -k 10 300 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint $mnt $file; then
         rmdir $mnt 2>/dev/null
-        REPLY="образ диска не открылся"; return 1
+        REPLY="$(words "образ диска не открылся" "the disk image did not open")"; return 1
       fi
       pkg=$mnt/$inst ;;
-    *) REPLY="загрузка не .pkg и не .dmg"; return 1 ;;
+    *) REPLY="$(words "загрузка не .pkg и не .dmg" "the download is neither a .pkg nor a .dmg")"; return 1 ;;
   esac
   if [[ ! -f $pkg ]]; then
-    REPLY="в загрузке нет «$inst»" rc=1
+    REPLY="$(words "в загрузке нет «$inst»" "the download has no «$inst»")" rc=1
   elif held_by ${(s:|:)names}; then
     rc=2   # opened while the installer was being fetched: it waits, as an open app does
   else
@@ -658,11 +666,11 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
       cur=0
       [[ -d $app ]] && { app_current $app $version; cur=$? }
       if [[ ! -d $app ]]; then
-        REPLY="установщик отработал, а приложения «${app:t}» после него нет" rc=1
+        REPLY="$(words "установщик отработал, а приложения «${app:t}» после него нет" "the installer ran, and «${app:t}» is gone after it")" rc=1
       elif (( cur == 1 && same )); then
-        REPLY="помощник не запускает один пакет дважды, а приложение на $REPLY — обновите его в терминале" rc=1
+        REPLY="$(words "помощник не запускает один пакет дважды, а приложение на $REPLY — обновите его в терминале" "the helper does not run one package twice, and the app is at $REPLY — upgrade it in a terminal")" rc=1
       elif (( cur == 1 )); then
-        REPLY="установщик отработал, а приложение осталось на $REPLY" rc=1
+        REPLY="$(words "установщик отработал, а приложение осталось на $REPLY" "the installer ran, and the app is still at $REPLY")" rc=1
       elif (( cur == 2 && same )); then
         # Nothing was run now. The helper ran this package before, and the answer was lost: the
         # note made then says what was on disk. Changed since — that installer did its work.
@@ -674,12 +682,12 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
           rc=3
         else
           rm -f $STATE/helper/$token.sent   # settled: that installer did nothing here
-          REPLY="помощник уже запускал этот пакет и второй раз не запускает, а версию приложения ($REPLY) не сверить с $version — обновите его в терминале" rc=1
+          REPLY="$(words "помощник уже запускал этот пакет и второй раз не запускает, а версию приложения ($REPLY) не сверить с $version — обновите его в терминале" "the helper has run this package and does not run it again, and the app's version ($REPLY) cannot be compared with $version — upgrade it in a terminal")" rc=1
         fi
       elif (( cur == 2 )) && [[ $REPLY == / ]]; then
-        REPLY="установщик отработал, а версию приложения после него не прочитать" rc=1
+        REPLY="$(words "установщик отработал, а версию приложения после него не прочитать" "the installer ran, and the app's version cannot be read after it")" rc=1
       elif (( cur == 2 )) && [[ $REPLY == $was ]]; then
-        REPLY="версию приложения не сверить с $version, а после установщика она прежняя ($REPLY)" rc=1
+        REPLY="$(words "версию приложения не сверить с $version, а после установщика она прежняя ($REPLY)" "the app's version cannot be compared with $version, and the installer did not change it ($REPLY)")" rc=1
       else
         helper_recorded
       fi
@@ -704,7 +712,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     read -r day ver why < $f
     if [[ $day == $today && $ver == $version ]]; then
       log "casks: $token already failed through the helper today — not tried again"
-      failures+=("помощник, $token: $why")
+      failures+=("$(words "помощник, $token: $why" "helper, $token: $why")")
       return
     fi
   fi
@@ -722,7 +730,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     if [[ $auto == true ]]; then self_left+=($token); else open_apps+=($token); fi
   else
     (( asked )) && print -r -- "$today $version $REPLY" > $f
-    failures+=("помощник, $token: $REPLY")
+    failures+=("$(words "помощник, $token: $REPLY" "helper, $token: $REPLY")")
   fi
 }
 
@@ -777,7 +785,7 @@ step_casks() {
     return 0
   }
   (( scheduled )) && load_helper
-  json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("Homebrew: нет списка приложений"); return }
+  json=$(brew outdated --cask --json=v2 2>> $log) || { failures+=("$(words "Homebrew: нет списка приложений" "Homebrew: no list of casks")"); return }
   names=(${(f)"$(jq -r '.casks[].name' <<< $json)"})
   pinned=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $json)"})
   # An app that updates itself and came from an installer (.pkg) is never in that list: Homebrew
@@ -789,7 +797,7 @@ step_casks() {
     pinned+=(${(f)"$(jq -r '.casks[] | select(.pinned == true) | .name' <<< $greedy)"})
     extra=(${extra:|names})
   else
-    failures+=("Homebrew: нет списка приложений с установщиком")
+    failures+=("$(words "Homebrew: нет списка приложений с установщиком" "Homebrew: no list of casks with an installer")")
     listed=0   # nothing is known about them this time: the days they have been behind stay
   fi
   if (( ! $#names && ! $#extra )); then
@@ -797,7 +805,7 @@ step_casks() {
     (( listed )) && rm -f $STATE/since/lag-*(N)
     return
   fi
-  info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("Homebrew: нет сведений о приложениях"); return }
+  info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("$(words "Homebrew: нет сведений о приложениях" "Homebrew: no details of the casks")"); return }
   while IFS=$'\t' read -r token pkg auto version inst apps ids gone pkgs after deletes; do
     if [[ $auto == true && $pkg == true ]]; then
       # Its app is the one in the Applications folders whose bundle id the cask names as the
@@ -986,9 +994,9 @@ step_casks() {
     fi
     # The days an app has been behind stay: it is no further on than before the try.
     if (( $#failed )); then
-      failures+=("Homebrew, приложения: ${(j:, :)failed}")
+      failures+=("$(words "Homebrew, приложения: ${(j:, :)failed}" "Homebrew casks: ${(j:, :)failed}")")
     else
-      failures+=("Homebrew, приложения: обновлены, но команда закончилась ошибкой")
+      failures+=("$(words "Homebrew, приложения: обновлены, но команда закончилась ошибкой" "Homebrew casks: upgraded, but the command ended with an error")")
     fi
   fi
   upgraded+=($made)
@@ -1169,11 +1177,11 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
     print -p -r -- '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mac-update","version":"1"}}}' 2>/dev/null
     print -p -r -- '{"jsonrpc":"2.0","method":"notifications/initialized"}' 2>/dev/null
     if ! setapp_ask list_available_apps '{}' 60; then
-      log "setapp: no list of its apps — $REPLY"; failures+=("Setapp не ответил"); return
+      log "setapp: no list of its apps — $REPLY"; failures+=("$(words "Setapp не ответил" "Setapp did not answer")"); return
     fi
     list=$REPLY
     if ! jq -e '.apps | type == "array"' <<< $list >/dev/null 2>&1; then
-      log "setapp: its list of apps cannot be read"; failures+=("Setapp: непонятный ответ"); return
+      log "setapp: its list of apps cannot be read"; failures+=("$(words "Setapp: непонятный ответ" "Setapp: an answer that cannot be read")"); return
     fi
     for app in $waiting; do
       name=${app:t:r}
@@ -1199,12 +1207,12 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
           log "setapp: $name stays at $was — Setapp has nothing newer"
         fi
       else
-        log "setapp: $name was not updated — $REPLY"; failures+=("Setapp: не обновилось $name")
+        log "setapp: $name was not updated — $REPLY"; failures+=("$(words "Setapp: не обновилось $name" "Setapp: $name was not updated")")
       fi
       open -g $app >> $log 2>&1
       for i in {1..20}; do is_open ${app:t} && break; sleep $SETAPP_PAUSE; done
       if is_open ${app:t}; then setapp_closed drop $app
-      else log "setapp: $name did not open again"; failures+=("Setapp: $name не открылось снова"); fi
+      else log "setapp: $name did not open again"; failures+=("$(words "Setapp: $name не открылось снова" "Setapp: $name did not open again")"); fi
     done
   } always {
     kill $agent 2>/dev/null
@@ -1213,7 +1221,7 @@ step_setapp() {  # Setapp updates its apps itself, but never an open one: a menu
 
 step_system() {
   local list line label= title
-  list=$(softwareupdate --list 2>&1) || { print -r -- $list >> $log; failures+=("macOS: softwareupdate не ответил"); return }
+  list=$(softwareupdate --list 2>&1) || { print -r -- $list >> $log; failures+=("$(words "macOS: softwareupdate не ответил" "macOS: softwareupdate did not answer")"); return }
   print -r -- $list >> $log
   os_known=1
   for line in ${(f)list}; do
@@ -1225,7 +1233,7 @@ step_system() {
         os_waiting+=($title)
       else
         log "system: installing $label"
-        run softwareupdate --install $label || failures+=("macOS: не встало «$label»")
+        run softwareupdate --install $label || failures+=("$(words "macOS: не встало «$label»" "macOS: «$label» was not installed")")
       fi
       label=
     fi
@@ -1255,8 +1263,8 @@ item() {  # name level text → one line of the report
 
 report() {
   local mark=$1
-  jq -n --argjson items $items --argjson mark $mark \
-    '{title: "💻 Обновления Mac", items: $items, heartbeat: $mark}' > $STATE/report.json
+  jq -n --arg title "$(words "💻 Обновления Mac" "💻 Mac updates")" --argjson items $items --argjson mark $mark \
+    '{title: $title, items: $items, heartbeat: $mark}' > $STATE/report.json
   [[ -e $URL_FILE ]] || return 0
   post $STATE/report.json
   log "report: $REPLY"
@@ -1273,23 +1281,23 @@ finish() {
   items='[]'
 
   if (( clean )); then
-    item "Пакеты и инструменты" ok "без ошибок, шагов topgrade: $ok_steps"
+    item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "без ошибок, шагов topgrade: $ok_steps" "no errors, topgrade steps: $ok_steps")"
   else
-    item "Пакеты и инструменты" warning "сбой: ${(j:; :)failures} · mac-update status"
+    item "$(words "Пакеты и инструменты" "Packages and tools")" warning "$(words "сбой: ${(j:; :)failures} · mac-update status" "failed: ${(j:; :)failures} · mac-update status")"
     mark=false
   fi
 
-  (( $#by_helper )) && helped=" · установщик запустил помощник: ${(j:, :)by_helper}"
+  (( $#by_helper )) && helped="$(words " · установщик запустил помощник: ${(j:, :)by_helper}" " · installed by the helper: ${(j:, :)by_helper}")"
   if (( $#need_touch )); then
     d=$(days_since touch)
-    text="ждут Touch ID $d дн.: ${(j:, :)need_touch} — mac-update в терминале$helped"
-    if (( d >= TOUCH_DAYS )); then item "Приложения Homebrew" warning $text; mark=false; else item "Приложения Homebrew" ok $text; fi
+    text="$(words "ждут Touch ID $d дн.: ${(j:, :)need_touch} — mac-update в терминале$helped" "waiting for Touch ID $d d: ${(j:, :)need_touch} — mac-update in a terminal$helped")"
+    if (( d >= TOUCH_DAYS )); then item "$(words "Приложения Homebrew" "Homebrew apps")" warning $text; mark=false; else item "$(words "Приложения Homebrew" "Homebrew apps")" ok $text; fi
   else
     rm -f $STATE/since/touch
     if (( $#open_apps )); then
-      item "Приложения Homebrew" ok "обновятся, когда закроешь: ${(j:, :)open_apps}$helped"
+      item "$(words "Приложения Homebrew" "Homebrew apps")" ok "$(words "обновятся, когда закроешь: ${(j:, :)open_apps}$helped" "upgraded once you close them: ${(j:, :)open_apps}$helped")"
     else
-      item "Приложения Homebrew" ok "актуальны${adopted:+ · взято под учёт: ${(j:, :)adopted}}$helped"
+      item "$(words "Приложения Homebrew" "Homebrew apps")" ok "$(words "актуальны${adopted:+ · взято под учёт: ${(j:, :)adopted}}$helped" "up to date${adopted:+ · taken under Homebrew: ${(j:, :)adopted}}$helped")"
     fi
   fi
 
@@ -1302,9 +1310,9 @@ finish() {
       (( ${+helper_ok[$t]} && ${+holder[$t]} )) || lag_how=terminal
     done
     if [[ $lag_how == terminal ]]; then
-      item "Приложения с установщиком" warning "закрой их и запусти mac-update в терминале · отстают: ${(j:, :)lag_ru}"
+      item "$(words "Приложения с установщиком" "Apps with an installer")" warning "$(words "закрой их и запусти mac-update в терминале · отстают: ${(j:, :)lag_ru}" "close them and run mac-update in a terminal · behind: ${(j:, :)lag_en}")"
     else
-      item "Приложения с установщиком" warning "закрой их — обновятся при следующем прогоне · отстают: ${(j:, :)lag_ru}"
+      item "$(words "Приложения с установщиком" "Apps with an installer")" warning "$(words "закрой их — обновятся при следующем прогоне · отстают: ${(j:, :)lag_ru}" "close them — the next run upgrades them · behind: ${(j:, :)lag_en}")"
     fi
     mark=false
   fi
@@ -1320,16 +1328,16 @@ finish() {
   if (( $#os_waiting )); then
     d=0
     for t in $os_waiting; do n=$(days_since "restart-$t"); (( n > d )) && d=$n; done
-    text="${(j:, :)os_waiting} ждёт перезагрузки $d дн."
+    text="$(words "${(j:, :)os_waiting} ждёт перезагрузки $d дн." "${(j:, :)os_waiting} waits for a restart, $d d")"
     if (( d >= RESTART_DAYS )); then
-      item "macOS $os" warning "$text: Системные настройки → Основные → Обновление ПО"; mark=false
+      item "macOS $os" warning "$(words "$text: Системные настройки → Основные → Обновление ПО" "$text: System Settings → General → Software Update")"; mark=false
     else
-      item "macOS $os" ok "$text — если macOS не поставит сама, напомню"
+      item "macOS $os" ok "$(words "$text — если macOS не поставит сама, напомню" "$text — a reminder follows if macOS does not install it itself")"
     fi
   elif (( os_known )); then
-    item "macOS $os" ok "обновлений нет"
+    item "macOS $os" ok "$(words "обновлений нет" "no updates")"
   else
-    item "macOS $os" warning "проверить обновления не удалось"
+    item "macOS $os" warning "$(words "проверить обновления не удалось" "could not check for updates")"
   fi
 
   {
