@@ -46,6 +46,7 @@ case "$*" in
 esac'
 stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
 [[ "$*" == *--dry-run* ]] && exit 0
+sudo -n true 2>> $STUB_LOG/topgrade-sudo
 print "── 12:00:00 - Summary ──────"
 if [[ -n $STUB_TOPGRADE_FAIL ]]; then print "Brew: OK"; print "uv: FAILED"; exit 1; fi
 print "Brew: OK"; print "tldr: OK"'
@@ -169,6 +170,9 @@ check "clean run marks the day" test "$(cat $s/day)" = "$today 1 1"
 check "clean report: alive, three lines, all ok" jq -e '.heartbeat == true and (.items | length == 3) and all(.items[]; .level == "ok")' $s/report.json
 check "the address reaches curl on stdin, not in its arguments" zsh -c "grep -q TESTTOKEN $h/log/curl-stdin && ! grep -q TESTTOKEN $h/log/curl"
 check "the log says the report was sent" grep -q "report: sent" $h/Library/Logs/mac-update/$today.log
+
+check "topgrade: the steps that need root are off whatever its config says" grep -q -- '--disable system mas tailscale macports nix brew_cask' $h/log/topgrade
+check "topgrade: a step that reaches for sudo is refused, the real one is not called" zsh -c "grep -q 'no sudo in a scheduled run' $h/log/topgrade-sudo && [[ ! -e $h/log/sudo ]]"
 
 # 2. The same day again: the gate leaves at once, topgrade is not called a second time.
 before=$(wc -l < $h/log/topgrade)

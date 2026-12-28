@@ -25,4 +25,3 @@ autoremove = true
 [commands]
 "uv tools and Pythons" = "if command -v uv >/dev/null; then uv tool upgrade --all && uv python upgrade; else echo 'uv is not installed, skipped'; fi"
 "uv cache" = "if command -v uv >/dev/null; then UV_LOCK_TIMEOUT=10 uv cache prune 2>&1 || echo 'the uv cache is held by a running uv, skipped'; fi"
-"Brewfile" = "brew bundle dump --force --file=$HOME/Brewfile && echo 'Brewfile written'"

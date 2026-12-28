@@ -40,6 +40,8 @@ emulate -L zsh
 setopt pipe_fail
 
 export PATH="${MAC_UPDATE_TEST_BIN:+$MAC_UPDATE_TEST_BIN:}$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Homebrew of an Intel Mac; where the Apple Silicon one is, /usr/local is not searched.
+[[ ! -x /opt/homebrew/bin/brew && -x /usr/local/bin/brew ]] && path=(/usr/local/bin /usr/local/sbin $path)
 export LANG=en_US.UTF-8
 export HOMEBREW_NO_ASK=1 HOMEBREW_NO_ENV_HINTS=1
 export HOMEBREW_NO_UPGRADE_QUIT_CASKS=1          # brew never quits an app the owner has open
@@ -47,6 +49,8 @@ export HOMEBREW_NO_UPGRADE_QUIT_CASKS=1          # brew never quits an app the o
 # The owner's shell may switch that off for his own `brew upgrade`; a run does not inherit it.
 unset HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS
 export TOPGRADE_SKIP_BRKC_NOTIFY=true            # a new major topgrade must not stop to be read
+
+NO_ROOT_STEPS=(system mas tailscale macports nix brew_cask)   # topgrade's names
 
 LABEL=tech.morgunov.mac-update
 PLIST=$HOME/Library/LaunchAgents/$LABEL.plist
@@ -175,6 +179,7 @@ post() {  # $1 — a report file; REPLY says what became of it
 
 install() {
   local repo=${SELF:h:h} new n refused
+  command -v timeout >/dev/null || { print -u2 "mac-update needs the command timeout: macOS 27 has it, elsewhere brew install coreutils"; exit 1 }
   mkdir -p ${BIN:h} ${PLIST:h} $STATE $LOGS $HOME/.config/mac-update
   if [[ $SELF != $BIN ]]; then
     cp $SELF $BIN.new && chmod 755 $BIN.new && mv -f $BIN.new $BIN || { print -u2 "could not write $BIN"; exit 1 }
@@ -405,7 +410,12 @@ step_topgrade() {
     failures+=("$(words "topgrade не читает ~/.config/topgrade.toml — прогон отменён" "topgrade cannot read ~/.config/topgrade.toml — the run is called off")"); return
   fi
   if (( scheduled )); then
-    timeout -k 30 $TOPGRADE_LIMIT topgrade --no-ask-retry </dev/null > $out 2>&1
+    # Whatever the config says: the steps that need a password or root are off, casks are
+    # step_casks' work, and a sudo that any other step may reach for refuses at once.
+    mkdir -p $STATE/no-sudo && print -r -- $'#!/bin/sh\necho "mac-update: no sudo in a scheduled run" >&2\nexit 1' > $STATE/no-sudo/sudo \
+      && chmod 755 $STATE/no-sudo/sudo || { failures+=("$(words "topgrade: не удалось запретить sudo" "topgrade: sudo could not be switched off")"); return }
+    PATH=$STATE/no-sudo:$PATH timeout -k 30 $TOPGRADE_LIMIT topgrade --no-ask-retry \
+      --disable $NO_ROOT_STEPS </dev/null > $out 2>&1
     rc=$?
   else
     topgrade --no-ask-retry 2>&1 | tee $out
@@ -486,9 +496,9 @@ helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app
   # path to open. When it has verified the package it says «ready» and waits for «go»; then it
   # answers with one line when it is done.
   local fd size answer=
-  zmodload zsh/net/socket 2>> $log || { REPLY="this zsh has no sockets"; return 1 }
-  size=$(stat -f %z $2 2>> $log) || { REPLY="the installer cannot be read"; return 1 }
-  zsocket $HELPER_SOCK 2>> $log || { REPLY="the helper does not answer"; return 1 }
+  zmodload zsh/net/socket 2>> $log || { REPLY="$(words "в этом zsh нет сокетов" "this zsh has no sockets")"; return 1 }
+  size=$(stat -f %z $2 2>> $log) || { REPLY="$(words "установщик не читается" "the installer cannot be read")"; return 1 }
+  zsocket $HELPER_SOCK 2>> $log || { REPLY="$(words "помощник не отвечает" "the helper does not answer")"; return 1 }
   fd=$REPLY
   asked=1   # from here on the helper may have run the installer, whatever comes back
   # In a subshell: when the helper refuses and hangs up, the broken pipe ends the subshell.
@@ -514,7 +524,7 @@ helper_send() {  # $1 — a cask, $2 — its installer, $3 — its apps («A.app
     [[ -n $answer ]] && rm -f $STATE/helper/$1.sent
   fi
   exec {fd}>&-
-  REPLY=${answer:-the helper gave no answer}
+  REPLY=${answer:-$(words "помощник не дал ответа" "the helper gave no answer")}
   [[ $answer == "refused: busy"* ]] && asked=0   # it took nothing: the next try may send it again
   # «same»: not newer than the package the helper has on record, so it was not run (a package
   # is run once). Nothing is taken from that answer: the app is looked at.
