@@ -22,9 +22,8 @@ jobs:
     steps:
       - uses: morgunovtech/ci/secrets@fd9c65a9f3fed98efc1a74e10c7a7a4a436b500f # v0.5.0
 
-  # The script needs macOS to run (date -j, stat -f, softwareupdate), and macOS runners cost a
-  # private repository ten times the minutes: here only that it parses. The smoke test
-  # (tests/smoke.zsh) runs on the Mac, before every merge, from `land`.
+  # The script needs macOS to run (date -j, stat -f, softwareupdate): on this Linux runner only
+  # that it parses. The smoke test (tests/smoke.zsh) runs on the author's Mac before every merge.
   syntax:
     name: syntax
     runs-on: ubuntu-latest
