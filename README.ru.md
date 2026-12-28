@@ -86,7 +86,7 @@ zsh tests/smoke.zsh
 
 ## Что создаётся на Mac и как убрать
 
-Полный список с командами — в таблице [What it creates outside the repo](README.md#what-it-creates-outside-the-repo). Коротко: `mac-update uninstall`, затем `sudo ~/mac-update/bin/mac-update-helper uninstall`, если стоит помощник, затем папки журнала и состояния, задача в боте и сама `~/mac-update`.
+Полный список с командами — в таблице [What it creates outside the repo](README.md#what-it-creates-outside-the-repo). Коротко: `mac-update uninstall`, затем `sudo ~/mac-update/bin/mac-update-helper uninstall`, если стоит помощник, затем папки журнала и состояния, `~/.config/mac-update` с адресом отчёта и языком, задача в боте и сама `~/mac-update`.
 
 ---
 Сделал [Семён Моргунов](https://s.morgunov.tech) в паре с Claude Code.
