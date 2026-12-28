@@ -159,6 +159,18 @@ run_in() {  # a fresh home → runs the script there with the stand-ins first on
 
 today=$(date +%F)
 
+# 0. Where Homebrew is, on either kind of Mac: the script's own lines, with stand-ins for the two
+# places. The stand-ins of a test always come first, or an Intel Mac would run the real brew here.
+for kind in arm intel both; do
+  r=$work/brew-$kind; mkdir -p $r/arm/bin $r/intel/bin
+  [[ $kind == intel ]] || install -m 755 /dev/null $r/arm/bin/brew
+  [[ $kind == arm ]] || install -m 755 /dev/null $r/intel/bin/brew
+  sed -n '/^brew_home=/,/^export PATH=/p' $script | sed "s#/opt/homebrew#$r/arm#g; s#/usr/local#$r/intel#g" > $r/path.zsh
+  want=$r/arm; [[ $kind == intel ]] && want=$r/intel
+  check "Homebrew's place, $kind: after the stand-ins and ~/.local/bin" test \
+    "$(HOME=/h MAC_UPDATE_TEST_BIN=/stubs zsh -fc "source $r/path.zsh; print -r -- \$PATH")" = "/stubs:/h/.local/bin:$want/bin:$want/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+done
+
 # 1. A clean scheduled run: the day is marked, the report carries the «alive» mark and goes out.
 h=$work/clean; mkdir -p $h/.config/mac-update
 print "https://tofs.example.com/api/heartbeat/TESTTOKEN/mac-update" > $h/.config/mac-update/tofs-heartbeat-url

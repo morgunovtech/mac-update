@@ -39,9 +39,10 @@
 emulate -L zsh
 setopt pipe_fail
 
-export PATH="${MAC_UPDATE_TEST_BIN:+$MAC_UPDATE_TEST_BIN:}$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
-# Homebrew of an Intel Mac; where the Apple Silicon one is, /usr/local is not searched.
-[[ ! -x /opt/homebrew/bin/brew && -x /usr/local/bin/brew ]] && path=(/usr/local/bin /usr/local/sbin $path)
+# Homebrew's place: /opt/homebrew, or /usr/local on an Intel Mac.
+brew_home=/opt/homebrew
+[[ ! -x /opt/homebrew/bin/brew && -x /usr/local/bin/brew ]] && brew_home=/usr/local
+export PATH="${MAC_UPDATE_TEST_BIN:+$MAC_UPDATE_TEST_BIN:}$HOME/.local/bin:$brew_home/bin:$brew_home/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 export LANG=en_US.UTF-8
 export HOMEBREW_NO_ASK=1 HOMEBREW_NO_ENV_HINTS=1
 export HOMEBREW_NO_UPGRADE_QUIT_CASKS=1          # brew never quits an app the owner has open
