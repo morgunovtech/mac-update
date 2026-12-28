@@ -46,6 +46,7 @@ case "$*" in
 esac'
 stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
 [[ "$*" == *--dry-run* ]] && exit 0
+sudo -n true 2>> $STUB_LOG/topgrade-sudo
 print "── 12:00:00 - Summary ──────"
 if [[ -n $STUB_TOPGRADE_FAIL ]]; then print "Brew: OK"; print "uv: FAILED"; exit 1; fi
 print "Brew: OK"; print "tldr: OK"'
@@ -148,17 +149,31 @@ check() {  # description, then a test command
 }
 
 run_in() {  # a fresh home → runs the script there with the stand-ins first on PATH
+  # The reports are checked in Russian unless the home says otherwise; English is section 4a.
   local home=$1; shift
-  mkdir -p $home/log
+  mkdir -p $home/log $home/.config/mac-update
+  [[ -e $home/.config/mac-update/lang ]] || print ru > $home/.config/mac-update/lang
   HOME=$home XDG_STATE_HOME= HOMEBREW_CACHE=$home/no-cache STUB_LOG=$home/log STUB_FIX=$home/fix \
     MAC_UPDATE_TEST_BIN=$stubs zsh $script "$@"
 }
 
 today=$(date +%F)
 
+# 0. Where Homebrew is, on either kind of Mac: the script's own lines, with stand-ins for the two
+# places. The stand-ins of a test always come first, or an Intel Mac would run the real brew here.
+for kind in arm intel both; do
+  r=$work/brew-$kind; mkdir -p $r/arm/bin $r/intel/bin
+  [[ $kind == intel ]] || install -m 755 /dev/null $r/arm/bin/brew
+  [[ $kind == arm ]] || install -m 755 /dev/null $r/intel/bin/brew
+  sed -n '/^brew_home=/,/^export PATH=/p' $script | sed "s#/opt/homebrew#$r/arm#g; s#/usr/local#$r/intel#g" > $r/path.zsh
+  want=$r/arm; [[ $kind == intel ]] && want=$r/intel
+  check "Homebrew's place, $kind: after the stand-ins and ~/.local/bin" test \
+    "$(HOME=/h MAC_UPDATE_TEST_BIN=/stubs zsh -fc "source $r/path.zsh; print -r -- \$PATH")" = "/stubs:/h/.local/bin:$want/bin:$want/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+done
+
 # 1. A clean scheduled run: the day is marked, the report carries the «alive» mark and goes out.
 h=$work/clean; mkdir -p $h/.config/mac-update
-print "https://devops-bot-production.up.railway.app/api/heartbeat/TESTTOKEN/mac-update" > $h/.config/mac-update/tofs-heartbeat-url
+print "https://tofs.example.com/api/heartbeat/TESTTOKEN/mac-update" > $h/.config/mac-update/tofs-heartbeat-url
 chmod 600 $h/.config/mac-update/tofs-heartbeat-url
 run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
@@ -167,6 +182,9 @@ check "clean run marks the day" test "$(cat $s/day)" = "$today 1 1"
 check "clean report: alive, three lines, all ok" jq -e '.heartbeat == true and (.items | length == 3) and all(.items[]; .level == "ok")' $s/report.json
 check "the address reaches curl on stdin, not in its arguments" zsh -c "grep -q TESTTOKEN $h/log/curl-stdin && ! grep -q TESTTOKEN $h/log/curl"
 check "the log says the report was sent" grep -q "report: sent" $h/Library/Logs/mac-update/$today.log
+
+check "topgrade: the steps that need root are off whatever its config says" grep -q -- '--disable system mas tailscale macports nix brew_cask' $h/log/topgrade
+check "topgrade: a step that reaches for sudo is refused, the real one is not called" zsh -c "grep -q 'no sudo in a scheduled run' $h/log/topgrade-sudo && [[ ! -e $h/log/sudo ]]"
 
 # 2. The same day again: the gate leaves at once, topgrade is not called a second time.
 before=$(wc -l < $h/log/topgrade)
@@ -182,12 +200,35 @@ check "failed run leaves the day open" test "$(cat $s/day)" = "$today 1 0"
 check "failed report: no mark, a warning naming the step" jq -e '.heartbeat == false and .items[0].level == "warning" and (.items[0].text | contains("uv"))' $s/report.json
 check "no address file — nothing is sent" test ! -e $h/log/curl-stdin
 
-# 4. A file that is not a TofsDevOps heartbeat address is refused.
-h=$work/badurl; mkdir -p $h/.config/mac-update
-print "https://example.com/api/heartbeat/x/y" > $h/.config/mac-update/tofs-heartbeat-url
-chmod 600 $h/.config/mac-update/tofs-heartbeat-url
-run_in $h --scheduled
-check "a foreign address is not requested" test ! -e $h/log/curl-stdin
+# 4. A file that is not a TofsDevOps heartbeat address is refused, whoever hosts the bot.
+n=0
+for bad in "http://tofs.example.com/api/heartbeat/x/y" "https://me:pw@tofs.example.com/api/heartbeat/x/y" \
+  "https://tofs.example.com/other/x/y" "https://tofs.example.com/api/heartbeat/x/y?to=z" "https://tofs.example.com/api/heartbeat/x" \
+  "https://tofs.example.com/api/heartbeat/x/y\"
+url = \"https://other.example.com"; do
+  h=$work/badurl$(( ++n )); mkdir -p $h/.config/mac-update
+  print -r -- $bad > $h/.config/mac-update/tofs-heartbeat-url
+  chmod 600 $h/.config/mac-update/tofs-heartbeat-url
+  run_in $h drill
+  check "not a heartbeat address, not requested: ${bad%%$'\n'*}" test ! -e $h/log/curl-stdin
+done
+
+# 4a. English is what a Mac gets that was told nothing, and Russian only with «ru» in the file.
+h=$work/english; mkdir -p $h/.config/mac-update; : > $h/.config/mac-update/lang
+s=$h/.local/state/mac-update
+STUB_TOPGRADE_FAIL=1 STUB_SU_FAIL=1 run_in $h --scheduled
+check "english: a failed run reports and is shown without a Russian word" zsh -c "jq -e '.title == \"💻 Mac updates\" and .items[0].name == \"Packages and tools\" and (.items[0].text | startswith(\"failed: uv\"))' $s/report.json && grep -q '^result: FAILED — uv; macOS: softwareupdate did not answer' $s/last"
+check "english: nothing in either is Russian" zsh -c "! LC_ALL=en_US.UTF-8 perl -CSD -ne 'if (/\\p{Cyrillic}/) { \$f = 1 } END { exit !\$f }' $s/report.json $s/last"
+run_in $h drill >/dev/null
+check "english: so is the drill" jq -e '.title == "💻 Mac updates" and .items[0].name == "Drill"' $s/drill.json
+print ru > $h/.config/mac-update/lang
+run_in $h drill >/dev/null
+check "russian: the same words as before there was a choice" jq -e '.title == "💻 Обновления Mac" and .items[0].name == "Учебная тревога"' $s/drill.json
+check "every Russian text in the script stands in a pair, before its English one" perl -CSD -Mutf8 -ne '
+  next if /^\s*lag_ru\+=/ || !/\p{Cyrillic}/;
+  my $l = $_; $f = 1 unless $l =~ s/\$\(words "(?:[^"]*\p{Cyrillic}[^"]*)" "(?:[^"\p{Cyrillic}]*)"\)//g;
+  $f = 1 if $l =~ /\p{Cyrillic}/;
+  END { exit($f ? 1 : 0) }' $script
 
 # 5. A drill posts a failed-run report and leaves the real one alone.
 h=$work/clean
