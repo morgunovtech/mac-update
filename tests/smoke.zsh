@@ -47,6 +47,7 @@ esac'
 stub topgrade 'print -r -- "$*" >> $STUB_LOG/topgrade
 [[ "$*" == *--dry-run* ]] && exit 0
 sudo -n true 2>> $STUB_LOG/topgrade-sudo
+[[ -z $STUB_TOPGRADE_CUT ]] || exit 1
 print "── 12:00:00 - Summary ──────"
 if [[ -n $STUB_TOPGRADE_FAIL ]]; then print "Brew: OK"; print "uv: FAILED"; exit 1; fi
 print "Brew: OK"; print "tldr: OK"'
@@ -179,7 +180,7 @@ run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
 check "clean run exits 0" test $rc -eq 0
 check "clean run marks the day" test "$(cat $s/day)" = "$today 1 1"
-check "clean report: alive, three lines, all ok" jq -e '.heartbeat == true and (.items | length == 3) and all(.items[]; .level == "ok")' $s/report.json
+check "clean report: alive, three days of silence allowed, three lines, all ok" jq -e '.heartbeat == true and .patience == 4320 and (.items | length == 3) and all(.items[]; .level == "ok")' $s/report.json
 check "the address reaches curl on stdin, not in its arguments" zsh -c "grep -q TESTTOKEN $h/log/curl-stdin && ! grep -q TESTTOKEN $h/log/curl"
 check "the log says the report was sent" grep -q "report: sent" $h/Library/Logs/mac-update/$today.log
 
@@ -191,14 +192,28 @@ before=$(wc -l < $h/log/topgrade)
 run_in $h --scheduled
 check "a second call the same day does nothing" test "$(wc -l < $h/log/topgrade)" -eq "$before"
 
-# 3. A failed step: no «alive» mark, the first line is a warning, the day stays open.
+# 3. A failed step: the run still reached its end, so the mark is there and nobody is called for;
+# the first line names the step and the day stays open.
 h=$work/failed; mkdir -p $h
 STUB_TOPGRADE_FAIL=1 run_in $h --scheduled; rc=$?
 s=$h/.local/state/mac-update
 check "failed run exits non-zero" test $rc -ne 0
 check "failed run leaves the day open" test "$(cat $s/day)" = "$today 1 0"
-check "failed report: no mark, a warning naming the step" jq -e '.heartbeat == false and .items[0].level == "warning" and (.items[0].text | contains("uv"))' $s/report.json
+check "failed report: the mark, no warning, the step is named" jq -e '.heartbeat == true and all(.items[]; .level == "ok") and (.items[0].text | contains("uv"))' $s/report.json
+check "failed report: how many steps and where the whole story is" jq -e '.items[0].text | contains("(1)") and contains("mac-update status")' $s/report.json
 check "no address file — nothing is sent" test ! -e $h/log/curl-stdin
+
+# 3b. Homebrew does not answer: nothing is known of its apps, so nothing is called current and the
+# days one has waited for Touch ID stay.
+h=$work/silent-brew; s=$h/.local/state/mac-update; mkdir -p $s/since $h/fix; print "2026-01-01 x" > $s/since/touch
+print '{"casks":[{"name":"plain"}]}' > $h/fix/outdated.json
+STUB_INFO_FAIL=1 run_in $h --scheduled
+check "Homebrew silent: its line is «could not check», the days of waiting stay" zsh -c "jq -e '.items[1].level == \"unknown\"' $s/report.json && [[ \"\$(cat $s/since/touch)\" == '2026-01-01 x' ]]"
+
+# 3a. A run cut short: topgrade never came to its summary. That is not a finished run.
+h=$work/cut; mkdir -p $h
+STUB_TOPGRADE_CUT=1 run_in $h --scheduled
+check "a run cut short: no mark, a warning" jq -e '.heartbeat == false and .items[0].level == "warning" and (.items[0].text | contains("topgrade остановился до итога"))' $h/.local/state/mac-update/report.json
 
 # 4. A file that is not a TofsDevOps heartbeat address is refused, whoever hosts the bot.
 n=0
@@ -217,7 +232,7 @@ done
 h=$work/english; mkdir -p $h/.config/mac-update; : > $h/.config/mac-update/lang
 s=$h/.local/state/mac-update
 STUB_TOPGRADE_FAIL=1 STUB_SU_FAIL=1 run_in $h --scheduled
-check "english: a failed run reports and is shown without a Russian word" zsh -c "jq -e '.title == \"💻 Mac updates\" and .items[0].name == \"Packages and tools\" and (.items[0].text | startswith(\"failed: uv\"))' $s/report.json && grep -q '^result: FAILED — uv; macOS: softwareupdate did not answer' $s/last"
+check "english: a failed run reports and is shown without a Russian word" zsh -c "jq -e '.title == \"💻 Mac updates\" and .items[0].name == \"Packages and tools\" and (.items[0].text | startswith(\"not updated (2)\") and contains(\"uv\"))' $s/report.json && grep -q '^result: FAILED — uv; macOS: softwareupdate did not answer' $s/last"
 check "english: nothing in either is Russian" zsh -c "! LC_ALL=en_US.UTF-8 perl -CSD -ne 'if (/\\p{Cyrillic}/) { \$f = 1 } END { exit !\$f }' $s/report.json $s/last"
 run_in $h drill >/dev/null
 check "english: so is the drill" jq -e '.title == "💻 Mac updates" and .items[0].name == "Drill"' $s/drill.json
@@ -235,7 +250,7 @@ h=$work/clean
 : > $h/log/curl-stdin
 out=$(run_in $h drill)
 check "drill is sent" test "$out" = "drill report: sent"
-check "drill report has no mark" jq -e '.heartbeat == false' $h/.local/state/mac-update/drill.json
+check "drill report has no mark, and is a run cut short" jq -e '.heartbeat == false and .patience == 4320 and (.items[0].text | contains("оборвался"))' $h/.local/state/mac-update/drill.json
 check "the real report is untouched" jq -e '.heartbeat == true' $h/.local/state/mac-update/report.json
 
 # 6. An unknown argument is a usage error.
@@ -354,7 +369,7 @@ check "installer: unattended none is upgraded, the ordinary cask is" grep -qx "u
 check "installer: the first days it is left to its own updater; current, ahead or one-app is not named" grep -qx "behind, left to their own updater: lag-behind lag-open lag-unknown lag-gone" $s/last
 check "installer: the first days the run is clean and nothing is reported" zsh -c "(( $rc == 0 )) && jq -e '.heartbeat == true and (.items | length == 3)' $s/report.json && ! grep -q 'did not catch up' $s/last"
 check "installer: the day it fell behind is kept, with the version on disk" test "$(cat $s/since/lag-lag-behind)" = "$today 8.0.0.0/8000000"
-# Five days on: it waits for the owner — a line in status and in the report, no «alive» mark, and
+# Five days on: it waits for the owner — a line in status and in the report, and
 # still no failure. An app that caught up in the meantime drops out and its count starts anew.
 old=$(date -v-5d +%F)
 print "$old 8.0.0.0/8000000" > $s/since/lag-lag-behind
@@ -364,7 +379,7 @@ app $h "Open Lag" tech.morgunov.openlag 3.0.1 301
 print "$today 0 0" > $s/day
 run_in $h --scheduled; rc=$?
 check "installer: after five days status says what to run" grep -qx "behind, their own updater did not catch up (close the app, run mac-update in a terminal): lag-behind (5 d), lag-unknown (5 d)" $s/last
-check "installer: and the report brings it up without the mark" jq -e '.heartbeat == false and (.items | length == 4) and any(.items[]; .level == "warning" and (.text | contains("lag-behind (5 дн.)")) and (.text | contains("mac-update в терминале")))' $s/report.json
+check "installer: and the report brings it up, the run being done" jq -e '.heartbeat == true and (.items | length == 4) and any(.items[]; .level == "warning" and (.text | contains("lag-behind (5 дн.)")) and (.text | contains("mac-update в терминале")))' $s/report.json
 check "installer: waiting is not a failure" zsh -c "(( $rc == 0 )) && grep -q '^result: clean' $s/last && [[ \"\$(cat $s/day)\" == '$today 1 1' ]]"
 check "installer: still never upgraded unattended" zsh -c "! grep -q 'upgrade --cask.*lag-' $h/log/brew"
 check "installer: the app that caught up is forgotten" test ! -e $s/since/lag-lag-open
@@ -406,6 +421,7 @@ t=$work/installer-nolist; mkdir -p $t/.local/state/mac-update/since; cp -R $h/fi
 print "$old 8.0.0.0/8000000" > $t/.local/state/mac-update/since/lag-lag-behind
 STUB_GREEDY_FAIL=1 run_in $t --scheduled; rc=$?
 check "installer: no greedy list is a failed step" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — Homebrew: нет списка приложений с установщиком' $t/.local/state/mac-update/last"
+check "installer: no greedy list — its apps are «could not check»" jq -e 'any(.items[]; .name == "Приложения с установщиком" and .level == "unknown")' $t/.local/state/mac-update/report.json
 check "installer: the ordinary cask is upgraded all the same" grep -qx "upgrade --cask plain" $t/log/brew
 check "installer: and the days an app has been behind are not forgotten" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old 8.0.0.0/8000000"
 
@@ -781,7 +797,7 @@ print "$today 0 0" > $s/day
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 check "wired: once its app is closed the cask is upgraded, and the corrected installer passes" zsh -c "(( $rc == 0 )) && grep -qx 'installed by the root helper: zoom engine-dj' $s/last"
 check "wired: a version with a comma in it is recorded too" test -d "$h/fix/Caskroom/engine-dj/.metadata/5.4,abc"
-check "wired: after five days the open app is reported — to be closed, no terminal needed" zsh -c "grep -qx 'behind, their own updater did not catch up (close the app, the next scheduled run upgrades it): garmin-express (5 d, Open Garmin.app is open)' $s/last && jq -e '.heartbeat == false and any(.items[]; .level == \"warning\" and (.text | contains(\"обновятся при следующем прогоне\")) and (.text | contains(\"открыто Open Garmin.app\")))' $s/report.json"
+check "wired: after five days the open app is reported — to be closed, no terminal needed" zsh -c "grep -qx 'behind, their own updater did not catch up (close the app, the next scheduled run upgrades it): garmin-express (5 d, Open Garmin.app is open)' $s/last && jq -e '.heartbeat == true and any(.items[]; .level == \"warning\" and (.text | contains(\"обновятся при следующем прогоне\")) and (.text | contains(\"открыто Open Garmin.app\")))' $s/report.json"
 # The app is put back to an older version after the helper installed the new one: it is behind,
 # whatever the helper's own note says, and goes to the helper again — which does not run the
 # same package twice, so the run says the app is behind and leaves it to the owner.
@@ -792,6 +808,8 @@ n=$(grep -c 'tailscale-app.pkg' $h/log/installer)
 print "$today 0 0" > $s/day
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 check "wired: an app put back to an older version is not taken for a stale record, and the same package is not run twice" zsh -c "(( $rc != 0 )) && [[ \$(grep -c 'tailscale-app.pkg' $h/log/installer) == $n ]] && grep -q '^result: FAILED — помощник, tailscale-app: помощник не запускает один пакет дважды, а приложение на 1.0/1' $s/last && grep -q 'tailscale-app: not newer than the package on record' $r/Library/Logs/$label.log"
+check "wired: what only a terminal can upgrade is a warning, not «tried again»" jq -e '.heartbeat == true and any(.items[]; .level == "warning" and (.text | contains("tailscale-app") and contains("mac-update в терминале")))' $h/.local/state/mac-update/report.json
+check "wired: and nothing in the report promises to try it again" jq -e 'all(.items[]; .text | contains("повторю сам") | not)' $h/.local/state/mac-update/report.json
 # An installer that ran and left the app where it was is a failure, not an upgrade.
 t=$work/wired-stuck; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 command rm -rf $t/fix/Caskroom/zoom; ( h=$t; cask zoom 7.0 )
@@ -811,6 +829,7 @@ n=0; until [[ -S $r/var/run/$label.sock ]] || (( ++n > 50 )); do sleep 0.1; done
 print '{"casks":[{"name":"zoom"}]}' > $t/fix/outdated-greedy.json; print '{"casks":[]}' > $t/fix/outdated.json
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "wired: an installer that left the app at the old version is a failed step, and nothing is recorded" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, zoom: установщик отработал, а приложение осталось на 7.0/7' $t/.local/state/mac-update/last && [[ -d $t/fix/Caskroom/zoom/7.0 && ! -e $t/.local/state/mac-update/helper/zoom ]]"
+check "wired: that is a warning from the first day" jq -e 'any(.items[]; .level == "warning" and (.text | contains("zoom") and contains("mac-update в терминале")))' $t/.local/state/mac-update/report.json
 # The same for an app known only from the package's receipt; and an installer after which the
 # app is not there at all is no upgrade either.
 print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated.json; print '{"casks":[{"name":"amneziavpn"}]}' > $t/fix/outdated-greedy.json
@@ -847,6 +866,7 @@ package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-14 09:00:00
 print 'print 5.4 > ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundleShortVersionString; STUB_INSTALLER_FAIL=1' > $t/fix/on-install
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "lost answer: an app that changed is recorded though its version cannot be compared, the step failed" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: failed: the installer ended' $t/.local/state/mac-update/last && [[ -d '$t/fix/Caskroom/engine-dj/5.4-r2,abc' && ! -e $t/.local/state/mac-update/helper/engine-dj.sent ]]"
+check "lost answer: an app that did change asks for no terminal" jq -e 'all(.items[]; .level != "warning")' $t/.local/state/mac-update/report.json
 # The run itself was cut off after «go»: only its note is left. The helper answers «same».
 engine_back; print "5.4-r2,abc 5.3/5" > $t/.local/state/mac-update/helper/engine-dj.sent
 n=$(grep -c 'engine-dj.pkg' $t/log/installer)
@@ -969,10 +989,10 @@ check "restart: the first day the run is clean, status names the update" zsh -c 
 command rm $s/day; print "$(date -v-1d +%F)" > "$s/since/restart-macOS 27.3.1"; run_in $h --scheduled
 check "restart: a day later it is still no warning" jq -e '.heartbeat == true and all(.items[]; .level == "ok")' $s/report.json
 command rm $s/day; print "$(date -v-2d +%F)" > "$s/since/restart-macOS 27.3.1"; run_in $h --scheduled
-check "restart: after two days the report asks for it, whole and without the mark" jq -e '.heartbeat == false and any(.items[]; .level == "warning" and (.text | endswith("macOS 27.3.1 ждёт перезагрузки 2 дн.: Системные настройки → Основные → Обновление ПО")))' $s/report.json
+check "restart: after two days the report asks for it, whole, the run being done" jq -e '.heartbeat == true and any(.items[]; .level == "warning" and (.text | endswith("macOS 27.3.1 ждёт перезагрузки 2 дн.: Системные настройки → Основные → Обновление ПО")))' $s/report.json
 check "restart: a run never installs it" zsh -c "! grep -q -- --install $h/log/softwareupdate"
 command rm $s/day; STUB_SU_FAIL=1 run_in $h --scheduled; rc=$?
-check "restart: a failed look is a failed step, says so, and keeps the count" zsh -c "(( $rc != 0 )) && [[ \$(<'$s/since/restart-macOS 27.3.1') == $(date -v-2d +%F) ]] && jq -e 'any(.items[]; .level == \"warning\" and .text == \"проверить обновления не удалось\") and all(.items[]; .text != \"обновлений нет\")' $s/report.json"
+check "restart: a failed look is a failed step, says so, and keeps the count" zsh -c "(( $rc != 0 )) && [[ \$(<'$s/since/restart-macOS 27.3.1') == $(date -v-2d +%F) ]] && jq -e 'any(.items[]; .level == \"unknown\" and .text == \"проверить обновления не удалось\") and all(.items[]; .text != \"обновлений нет\")' $s/report.json"
 sed -i '' 's/27\.3\.1/27.3.2/g' $fix/softwareupdate; command rm -f $s/day; run_in $h --scheduled
 check "restart: the update that replaces it is counted from its own first day" zsh -c "jq -e '.heartbeat == true' $s/report.json && grep -q '^waiting for a restart, 0 d .*: macOS 27.3.2$' $s/last && [[ ! -e '$s/since/restart-macOS 27.3.1' ]]"
 command rm -f $fix/softwareupdate $s/day; run_in $h --scheduled

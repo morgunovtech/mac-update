@@ -40,7 +40,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
 | `mac-update` | the same run from a terminal, plus what needs Touch ID: casks with an installer, apps another account owns, the App Store (`mas`) |
 | `mac-update install` / `uninstall` | set the schedule up / take it down |
 | `sudo ~/mac-update/bin/mac-update-helper install` / `… uninstall` | set the [root helper](docs/how-it-works.md#the-root-helper) up / take it down |
-| `mac-update drill` | sends the bot a report of a failed run, to see what it shows; `mac-update resend` puts the real one back |
+| `mac-update drill` | sends the bot a report of a run cut short, to see what it shows; `mac-update resend` puts the real one back |
 
 ## What a run does
 
@@ -64,7 +64,7 @@ Every rule and exception, and what exactly the root helper does and trusts: [doc
 
 Optional. [TofsDevOps](https://github.com/morgunovtech/Tofs_DevOps_bot) is a monitoring bot for Telegram that you host yourself. Create a heartbeat job in it with a daily rhythm and put its address, `https://<your bot>/api/heartbeat/<token>/<job>`, into `~/.config/mac-update/tofs-heartbeat-url`, mode 600. The address is a secret: it never goes into a repository. Nothing that is not an https address of this shape is requested; no file, no report.
 
-Every run posts three lines — packages, casks, macOS — and a fourth while an app from an installer has been behind for 5 days. A clean run marks the job alive; a run with a failed step, or with something that has waited for you past its limit, reports without the mark. The bot calls a job silent 25 % past its rhythm, so a Mac that stays off for more than 30 hours gets one note.
+Every run posts three lines — packages, casks, macOS — and a fourth while an app from an installer has been behind for 5 days. A run that reached its end marks the job alive, even when one of its steps failed: the report names the step, the next run tries it again, and nobody is called for it. A warning is only what waits for you past its limit (Touch ID, an app to close, a restart), an app whose installer the helper ran in vain, or a run that was cut short — that one comes without the mark. The report also tells the bot to wait three days (`"patience"`, TofsDevOps 4.4.0 and later) before it calls the Mac silent, so a laptop shut for a weekend is not news.
 
 The report and the reasons in `mac-update status` are in English. For Russian:
 

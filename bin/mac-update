@@ -12,7 +12,7 @@
 #                            ~/.local/bin, writes the LaunchAgent and loads it; run again
 #                            after a change. A scheduled run pulls that checkout itself
 #   mac-update uninstall     stops the schedule and removes the script and the LaunchAgent
-#   mac-update drill         sends the bot a report of a failed run, to see what it says
+#   mac-update drill         sends the bot a report of a run cut short, to see what it says
 #   mac-update resend        sends the last real report again (ends a drill)
 #
 # A run: topgrade (Homebrew formulae, uv, Claude Code, gh extensions and the rest of
@@ -33,8 +33,9 @@
 #
 # The result goes to the log (~/Library/Logs/mac-update/), to `mac-update status` and, when
 # ~/.config/mac-update/tofs-heartbeat-url holds a TofsDevOps heartbeat address, to the bot:
-# a clean run marks the job alive; a run with a failed step, or with something that has
-# waited for the owner too long, reports without the mark, so the bot brings it up.
+# a run that reached its end marks the job alive, a run cut short does not. Something that
+# has waited for the owner too long is a warning line; a step that failed is only named — the
+# next run tries it again. A Mac that is off is not news for three days.
 
 emulate -L zsh
 setopt pipe_fail
@@ -75,6 +76,7 @@ TOPGRADE_LIMIT=3000    # seconds; a step that hangs must not hold the day
 TOUCH_DAYS=7           # a cask waiting for Touch ID this long is brought up
 LAG_DAYS=5             # an app from an installer gets this long to update itself, then it is too
 RESTART_DAYS=2         # so is a macOS update waiting for a restart
+PATIENCE=4320          # minutes the bot may hear nothing before it says so: a Mac shut for a weekend
 ADOPT_LIMIT=1200       # seconds for Homebrew to fetch one app it takes over
 ADOPT_RETRY_DAYS=7     # an app Homebrew could not take over is looked at again this often
 # The root helper (bin/mac-update-helper): its socket, its allowlist and its log. Root's own
@@ -249,11 +251,12 @@ uninstall() {
   print "Left in place: the logs ($LOGS), the state ($STATE) and ~/.config/mac-update."
 }
 
-drill() {  # what the bot shows and says when a run fails — without failing one
+drill() {  # what the bot shows and says when a run is cut short — without cutting one
   mkdir -p $STATE
   jq -n --arg title "$(words "💻 Обновления Mac" "💻 Mac updates")" --arg name "$(words "Учебная тревога" "Drill")" \
-    --arg text "$(words "так выглядит сбой прогона · настоящий отчёт вернёт mac-update resend" "this is what a failed run looks like · mac-update resend puts the real report back")" \
-    '{title: $title, heartbeat: false, items: [{name: $name, level: "warning", text: $text}]}' > $STATE/drill.json
+    --arg text "$(words "так выглядит прогон, который оборвался · настоящий отчёт вернёт mac-update resend" "this is what a run cut short looks like · mac-update resend puts the real report back")" \
+    --argjson patience $PATIENCE \
+    '{title: $title, heartbeat: false, patience: $patience, items: [{name: $name, level: "warning", text: $text}]}' > $STATE/drill.json
   post $STATE/drill.json
   print "drill report: $REPLY"
 }
@@ -345,6 +348,11 @@ trap 'exit 130' INT TERM HUP
 log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
+typeset -a by_hand       # casks whose installer the helper ran in vain: it does not run one package twice
+typeset -a by_hand_why   # their lines in `failures`: the report does not promise to try those again
+typeset -i casks_known=0 # the list of casks was read
+typeset -i installers_known=1 # and the greedy one, which alone has the self-updating apps with an installer
+typeset -i cut_short=0   # topgrade never came to its summary: the run is not a finished one
 typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
 os_known=0   # the list of macOS updates was read
 typeset -a held_back   # casks behind that the owner pinned in Homebrew (`brew pin --cask`)
@@ -401,20 +409,20 @@ self_update() {  # the checkout this copy was installed from: pull it, take a ne
 step_topgrade() {
   local out=$STATE/topgrade.out rc check text line
   if ! command -v topgrade >/dev/null; then
-    failures+=("$(words "topgrade не установлен" "topgrade is not installed")"); return
+    failures+=("$(words "topgrade не установлен" "topgrade is not installed")"); cut_short=1; return
   fi
   # A config topgrade cannot read makes it fall back to its defaults — sudo, the App Store,
   # every step — without failing. Refuse to run on that.
   check=$(topgrade --dry-run --only tldr </dev/null 2>&1)
   if [[ $check == *'Failed to deserialize'* ]]; then
     print -r -- $check >> $log
-    failures+=("$(words "topgrade не читает ~/.config/topgrade.toml — прогон отменён" "topgrade cannot read ~/.config/topgrade.toml — the run is called off")"); return
+    failures+=("$(words "topgrade не читает ~/.config/topgrade.toml — прогон отменён" "topgrade cannot read ~/.config/topgrade.toml — the run is called off")"); cut_short=1; return
   fi
   if (( scheduled )); then
     # Whatever the config says: the steps that need a password or root are off, casks are
     # step_casks' work, and a sudo that any other step may reach for refuses at once.
     mkdir -p $STATE/no-sudo && print -r -- $'#!/bin/sh\necho "mac-update: no sudo in a scheduled run" >&2\nexit 1' > $STATE/no-sudo/sudo \
-      && chmod 755 $STATE/no-sudo/sudo || { failures+=("$(words "topgrade: не удалось запретить sudo" "topgrade: sudo could not be switched off")"); return }
+      && chmod 755 $STATE/no-sudo/sudo || { failures+=("$(words "topgrade: не удалось запретить sudo" "topgrade: sudo could not be switched off")"); cut_short=1; return }
     PATH=$STATE/no-sudo:$PATH timeout -k 30 $TOPGRADE_LIMIT topgrade --no-ask-retry \
       --disable $NO_ROOT_STEPS </dev/null > $out 2>&1
     rc=$?
@@ -425,10 +433,10 @@ step_topgrade() {
   text=$(sed $'s/\e\\[[0-9;]*[A-Za-z]//g' $out)
   print -r -- $text >> $log
   if (( rc == 124 )); then
-    failures+=("$(words "topgrade не уложился в $(( TOPGRADE_LIMIT / 60 )) мин" "topgrade was not done in $(( TOPGRADE_LIMIT / 60 )) min")"); return
+    failures+=("$(words "topgrade не уложился в $(( TOPGRADE_LIMIT / 60 )) мин" "topgrade was not done in $(( TOPGRADE_LIMIT / 60 )) min")"); cut_short=1; return
   fi
   if [[ $text != *' - Summary '* ]]; then
-    failures+=("$(words "topgrade остановился до итога (код $rc)" "topgrade stopped before its summary (code $rc)")"); return
+    failures+=("$(words "topgrade остановился до итога (код $rc)" "topgrade stopped before its summary (code $rc)")"); cut_short=1; return
   fi
   for line in ${(f)${text##* - Summary }}; do
     case $line in
@@ -662,6 +670,7 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
         if (( cur == 0 )) || [[ $cur == 2 && $REPLY != $was && $REPLY != / ]]; then
           log "casks: $token — the helper answered «$why», and the app is at $REPLY now (it was at $was): Homebrew's record is set right"
           helper_recorded
+          settled=1   # the installer did its work: nobody has to do it in a terminal
         fi
       fi
       REPLY=$why
@@ -712,7 +721,7 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
 }
 
 helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
-  local token version inst app after names auto day ver why f asked=0 rc
+  local token version inst app after names auto day ver why f asked=0 settled=0 rc
   IFS=$'\t' read -r token version inst app after names auto <<< $1
   f=$STATE/helper/$token.failed
   mkdir -p $STATE/helper
@@ -723,7 +732,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     read -r day ver why < $f
     if [[ $day == $today && $ver == $version ]]; then
       log "casks: $token already failed through the helper today — not tried again"
-      failures+=("$(words "помощник, $token: $why" "helper, $token: $why")")
+      failures+=("$(words "помощник, $token: $why" "helper, $token: $why")") by_hand+=($token) by_hand_why+=($failures[-1])
       return
     fi
   fi
@@ -740,8 +749,8 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     log "casks: $token waits — $REPLY was opened before its installer ran"
     if [[ $auto == true ]]; then self_left+=($token); else open_apps+=($token); fi
   else
-    (( asked )) && print -r -- "$today $version $REPLY" > $f
     failures+=("$(words "помощник, $token: $REPLY" "helper, $token: $REPLY")")
+    (( asked && ! settled )) && { print -r -- "$today $version $REPLY" > $f; by_hand+=($token) by_hand_why+=($failures[-1]) }
   fi
 }
 
@@ -809,14 +818,16 @@ step_casks() {
     extra=(${extra:|names})
   else
     failures+=("$(words "Homebrew: нет списка приложений с установщиком" "Homebrew: no list of casks with an installer")")
-    listed=0   # nothing is known about them this time: the days they have been behind stay
+    listed=0 installers_known=0   # nothing is known about them this time: the days they have been behind stay
   fi
   if (( ! $#names && ! $#extra )); then
     log "casks: all current"
+    casks_known=1
     (( listed )) && rm -f $STATE/since/lag-*(N)
     return
   fi
   info=$(brew info --cask --json=v2 $names $extra 2>> $log) || { failures+=("$(words "Homebrew: нет сведений о приложениях" "Homebrew: no details of the casks")"); return }
+  casks_known=1
   while IFS=$'\t' read -r token pkg auto version inst apps ids gone pkgs after deletes; do
     if [[ $auto == true && $pkg == true ]]; then
       # Its app is the one in the Applications folders whose bundle id the cask names as the
@@ -1275,15 +1286,18 @@ item() {  # name level text → one line of the report
 report() {
   local mark=$1
   jq -n --arg title "$(words "💻 Обновления Mac" "💻 Mac updates")" --argjson items $items --argjson mark $mark \
-    '{title: $title, items: $items, heartbeat: $mark}' > $STATE/report.json
+    --argjson patience $PATIENCE '{title: $title, items: $items, heartbeat: $mark, patience: $patience}' > $STATE/report.json
   [[ -e $URL_FILE ]] || return 0
   post $STATE/report.json
   log "report: $REPLY"
 }
 
 finish() {
+  # The mark says that the run reached its end. What waits for the owner is a warning line; a step
+  # that failed is tried again by the next run and is in `mac-update status`: nobody is called for it.
   local mark=true d n os text t lag_how= helped=
-  local -a lag_en lag_ru open_en
+  local -a lag_en lag_ru open_en again
+  again=(${failures:|by_hand_why})
   (( tries++ ))
   clean=1
   (( $#failures )) && clean=0
@@ -1291,25 +1305,38 @@ finish() {
   (( clean )) && print $today > $STATE/last-clean
   items='[]'
 
-  if (( clean )); then
+  if (( ! $#again )); then
     item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "без ошибок, шагов topgrade: $ok_steps" "no errors, topgrade steps: $ok_steps")"
-  else
+  elif (( cut_short )); then
     item "$(words "Пакеты и инструменты" "Packages and tools")" warning "$(words "сбой: ${(j:; :)failures} · mac-update status" "failed: ${(j:; :)failures} · mac-update status")"
     mark=false
+  else
+    # The line holds 120 signs: the count and where the rest is come before what may be cut.
+    text=${(j:; :)again}; (( $#text > 60 )) && text="${text[1,59]}…"
+    item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "не обновилось ($#again), повторю сам, подробно — mac-update status: $text" "not updated ($#again), tried again by itself, more in mac-update status: $text")"
   fi
 
   (( $#by_helper )) && helped="$(words " · установщик запустил помощник: ${(j:, :)by_helper}" " · installed by the helper: ${(j:, :)by_helper}")"
   if (( $#need_touch )); then
     d=$(days_since touch)
     text="$(words "ждут Touch ID $d дн.: ${(j:, :)need_touch} — mac-update в терминале$helped" "waiting for Touch ID $d d: ${(j:, :)need_touch} — mac-update in a terminal$helped")"
-    if (( d >= TOUCH_DAYS )); then item "$(words "Приложения Homebrew" "Homebrew apps")" warning $text; mark=false; else item "$(words "Приложения Homebrew" "Homebrew apps")" ok $text; fi
+    if (( d >= TOUCH_DAYS )); then item "$(words "Приложения Homebrew" "Homebrew apps")" warning $text; else item "$(words "Приложения Homebrew" "Homebrew apps")" ok $text; fi
   else
-    rm -f $STATE/since/touch
-    if (( $#open_apps )); then
+    (( casks_known )) && rm -f $STATE/since/touch
+    if (( ! casks_known )); then
+      item "$(words "Приложения Homebrew" "Homebrew apps")" unknown "$(words "проверить приложения не удалось" "could not check the apps")"
+    elif (( $#open_apps )); then
       item "$(words "Приложения Homebrew" "Homebrew apps")" ok "$(words "обновятся, когда закроешь: ${(j:, :)open_apps}$helped" "upgraded once you close them: ${(j:, :)open_apps}$helped")"
     else
       item "$(words "Приложения Homebrew" "Homebrew apps")" ok "$(words "актуальны${adopted:+ · взято под учёт: ${(j:, :)adopted}}$helped" "up to date${adopted:+ · taken under Homebrew: ${(j:, :)adopted}}$helped")"
     fi
+  fi
+
+  if (( casks_known && ! installers_known )); then
+    item "$(words "Приложения с установщиком" "Apps with an installer")" unknown "$(words "проверить не удалось" "could not be checked")"
+  fi
+  if (( $#by_hand )); then
+    item "$(words "Установщик не справился" "The installer did not do it")" warning "$(words "запусти mac-update в терминале: ${(j:, :)by_hand}" "run mac-update in a terminal: ${(j:, :)by_hand}")"
   fi
 
   # Each of these has been behind for LAG_DAYS already, so the line is a warning at once.
@@ -1325,7 +1352,6 @@ finish() {
     else
       item "$(words "Приложения с установщиком" "Apps with an installer")" warning "$(words "закрой их — обновятся при следующем прогоне · отстают: ${(j:, :)lag_ru}" "close them — the next run upgrades them · behind: ${(j:, :)lag_en}")"
     fi
-    mark=false
   fi
 
   os=$(sw_vers -productVersion)
@@ -1341,14 +1367,14 @@ finish() {
     for t in $os_waiting; do n=$(days_since "restart-$t"); (( n > d )) && d=$n; done
     text="$(words "${(j:, :)os_waiting} ждёт перезагрузки $d дн." "${(j:, :)os_waiting} waits for a restart, $d d")"
     if (( d >= RESTART_DAYS )); then
-      item "macOS $os" warning "$(words "$text: Системные настройки → Основные → Обновление ПО" "$text: System Settings → General → Software Update")"; mark=false
+      item "macOS $os" warning "$(words "$text: Системные настройки → Основные → Обновление ПО" "$text: System Settings → General → Software Update")"
     else
       item "macOS $os" ok "$(words "$text — если macOS не поставит сама, напомню" "$text — a reminder follows if macOS does not install it itself")"
     fi
   elif (( os_known )); then
     item "macOS $os" ok "$(words "обновлений нет" "no updates")"
   else
-    item "macOS $os" warning "$(words "проверить обновления не удалось" "could not check for updates")"
+    item "macOS $os" unknown "$(words "проверить обновления не удалось" "could not check for updates")"
   fi
 
   {
