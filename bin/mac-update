@@ -349,7 +349,9 @@ log=$LOGS/$today.log
 find $LOGS -name '*.log' -mtime +30 -delete 2>/dev/null
 
 typeset -a by_hand       # casks whose installer the helper ran in vain: it does not run one package twice
-typeset -i casks_known=0 # the lists of casks were read
+typeset -a by_hand_why   # their lines in `failures`: the report does not promise to try those again
+typeset -i casks_known=0 # the list of casks was read
+typeset -i installers_known=1 # and the greedy one, which alone has the self-updating apps with an installer
 typeset -i cut_short=0   # topgrade never came to its summary: the run is not a finished one
 typeset -a failures need_touch open_apps os_waiting upgraded adopted self_left lagging left_alone
 os_known=0   # the list of macOS updates was read
@@ -668,6 +670,7 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
         if (( cur == 0 )) || [[ $cur == 2 && $REPLY != $was && $REPLY != / ]]; then
           log "casks: $token — the helper answered «$why», and the app is at $REPLY now (it was at $was): Homebrew's record is set right"
           helper_recorded
+          settled=1   # the installer did its work: nobody has to do it in a terminal
         fi
       fi
       REPLY=$why
@@ -718,7 +721,7 @@ helper_try() {  # the caller's cask through the root helper: 0 — installed; 2 
 }
 
 helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
-  local token version inst app after names auto day ver why f asked=0 rc
+  local token version inst app after names auto day ver why f asked=0 settled=0 rc
   IFS=$'\t' read -r token version inst app after names auto <<< $1
   f=$STATE/helper/$token.failed
   mkdir -p $STATE/helper
@@ -729,7 +732,7 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     read -r day ver why < $f
     if [[ $day == $today && $ver == $version ]]; then
       log "casks: $token already failed through the helper today — not tried again"
-      failures+=("$(words "помощник, $token: $why" "helper, $token: $why")") by_hand+=($token)
+      failures+=("$(words "помощник, $token: $why" "helper, $token: $why")") by_hand+=($token) by_hand_why+=($failures[-1])
       return
     fi
   fi
@@ -746,8 +749,8 @@ helper_upgrade() {  # one cask, as step_casks queued it, through the root helper
     log "casks: $token waits — $REPLY was opened before its installer ran"
     if [[ $auto == true ]]; then self_left+=($token); else open_apps+=($token); fi
   else
-    (( asked )) && { print -r -- "$today $version $REPLY" > $f; by_hand+=($token) }
     failures+=("$(words "помощник, $token: $REPLY" "helper, $token: $REPLY")")
+    (( asked && ! settled )) && { print -r -- "$today $version $REPLY" > $f; by_hand+=($token) by_hand_why+=($failures[-1]) }
   fi
 }
 
@@ -815,7 +818,7 @@ step_casks() {
     extra=(${extra:|names})
   else
     failures+=("$(words "Homebrew: нет списка приложений с установщиком" "Homebrew: no list of casks with an installer")")
-    listed=0   # nothing is known about them this time: the days they have been behind stay
+    listed=0 installers_known=0   # nothing is known about them this time: the days they have been behind stay
   fi
   if (( ! $#names && ! $#extra )); then
     log "casks: all current"
@@ -1293,7 +1296,8 @@ finish() {
   # The mark says that the run reached its end. What waits for the owner is a warning line; a step
   # that failed is tried again by the next run and is in `mac-update status`: nobody is called for it.
   local mark=true d n os text t lag_how= helped=
-  local -a lag_en lag_ru open_en
+  local -a lag_en lag_ru open_en again
+  again=(${failures:|by_hand_why})
   (( tries++ ))
   clean=1
   (( $#failures )) && clean=0
@@ -1301,15 +1305,15 @@ finish() {
   (( clean )) && print $today > $STATE/last-clean
   items='[]'
 
-  if (( clean )); then
+  if (( ! $#again )); then
     item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "без ошибок, шагов topgrade: $ok_steps" "no errors, topgrade steps: $ok_steps")"
   elif (( cut_short )); then
     item "$(words "Пакеты и инструменты" "Packages and tools")" warning "$(words "сбой: ${(j:; :)failures} · mac-update status" "failed: ${(j:; :)failures} · mac-update status")"
     mark=false
   else
     # The line holds 120 signs: the count and where the rest is come before what may be cut.
-    text=${(j:; :)failures}; (( $#text > 60 )) && text="${text[1,59]}…"
-    item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "не обновилось ($#failures), повторю сам, подробно — mac-update status: $text" "not updated ($#failures), tried again by itself, more in mac-update status: $text")"
+    text=${(j:; :)again}; (( $#text > 60 )) && text="${text[1,59]}…"
+    item "$(words "Пакеты и инструменты" "Packages and tools")" ok "$(words "не обновилось ($#again), повторю сам, подробно — mac-update status: $text" "not updated ($#again), tried again by itself, more in mac-update status: $text")"
   fi
 
   (( $#by_helper )) && helped="$(words " · установщик запустил помощник: ${(j:, :)by_helper}" " · installed by the helper: ${(j:, :)by_helper}")"
@@ -1328,6 +1332,9 @@ finish() {
     fi
   fi
 
+  if (( casks_known && ! installers_known )); then
+    item "$(words "Приложения с установщиком" "Apps with an installer")" unknown "$(words "проверить не удалось" "could not be checked")"
+  fi
   if (( $#by_hand )); then
     item "$(words "Установщик не справился" "The installer did not do it")" warning "$(words "запусти mac-update в терминале: ${(j:, :)by_hand}" "run mac-update in a terminal: ${(j:, :)by_hand}")"
   fi

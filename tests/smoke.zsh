@@ -421,6 +421,7 @@ t=$work/installer-nolist; mkdir -p $t/.local/state/mac-update/since; cp -R $h/fi
 print "$old 8.0.0.0/8000000" > $t/.local/state/mac-update/since/lag-lag-behind
 STUB_GREEDY_FAIL=1 run_in $t --scheduled; rc=$?
 check "installer: no greedy list is a failed step" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — Homebrew: нет списка приложений с установщиком' $t/.local/state/mac-update/last"
+check "installer: no greedy list — its apps are «could not check»" jq -e 'any(.items[]; .name == "Приложения с установщиком" and .level == "unknown")' $t/.local/state/mac-update/report.json
 check "installer: the ordinary cask is upgraded all the same" grep -qx "upgrade --cask plain" $t/log/brew
 check "installer: and the days an app has been behind are not forgotten" test "$(cat $t/.local/state/mac-update/since/lag-lag-behind)" = "$old 8.0.0.0/8000000"
 
@@ -808,6 +809,7 @@ print "$today 0 0" > $s/day
 MAC_UPDATE_TEST_ROOT=$r run_in $h --scheduled; rc=$?
 check "wired: an app put back to an older version is not taken for a stale record, and the same package is not run twice" zsh -c "(( $rc != 0 )) && [[ \$(grep -c 'tailscale-app.pkg' $h/log/installer) == $n ]] && grep -q '^result: FAILED — помощник, tailscale-app: помощник не запускает один пакет дважды, а приложение на 1.0/1' $s/last && grep -q 'tailscale-app: not newer than the package on record' $r/Library/Logs/$label.log"
 check "wired: what only a terminal can upgrade is a warning, not «tried again»" jq -e '.heartbeat == true and any(.items[]; .level == "warning" and (.text | contains("tailscale-app") and contains("mac-update в терминале")))' $h/.local/state/mac-update/report.json
+check "wired: and nothing in the report promises to try it again" jq -e 'all(.items[]; .text | contains("повторю сам") | not)' $h/.local/state/mac-update/report.json
 # An installer that ran and left the app where it was is a failure, not an upgrade.
 t=$work/wired-stuck; mkdir -p $t/log; cp -R $h/fix $h/Applications $t/
 command rm -rf $t/fix/Caskroom/zoom; ( h=$t; cask zoom 7.0 )
@@ -864,6 +866,7 @@ package $t/fix/downloads/engine-dj.pkg XV2563R65Q notarized "2026-12-14 09:00:00
 print 'print 5.4 > ${STUB_FIX:h}/Applications/Engine.app/Contents/CFBundleShortVersionString; STUB_INSTALLER_FAIL=1' > $t/fix/on-install
 MAC_UPDATE_TEST_ROOT=$r run_in $t --scheduled; rc=$?
 check "lost answer: an app that changed is recorded though its version cannot be compared, the step failed" zsh -c "(( $rc != 0 )) && grep -q '^result: FAILED — помощник, engine-dj: failed: the installer ended' $t/.local/state/mac-update/last && [[ -d '$t/fix/Caskroom/engine-dj/5.4-r2,abc' && ! -e $t/.local/state/mac-update/helper/engine-dj.sent ]]"
+check "lost answer: an app that did change asks for no terminal" jq -e 'all(.items[]; .level != "warning")' $t/.local/state/mac-update/report.json
 # The run itself was cut off after «go»: only its note is left. The helper answers «same».
 engine_back; print "5.4-r2,abc 5.3/5" > $t/.local/state/mac-update/helper/engine-dj.sent
 n=$(grep -c 'engine-dj.pkg' $t/log/installer)
