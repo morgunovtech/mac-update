@@ -99,6 +99,7 @@ The smoke test runs the script in a throwaway home against stand-ins for `brew`,
 | The helper's log | each Mac, `/Library/Logs/tech.morgunov.mac-update-helper.log` | `sudo rm` the file |
 | What the helper installed, per cask (in the state folder above) | each Mac, `~/.local/state/mac-update/helper/` | goes with the state folder |
 | Homebrew's record of the apps it took over, and of the versions the helper installed | each Mac, `/opt/homebrew/Caskroom/` | `brew uninstall --cask NAME` removes the app too; nothing to do if the apps stay |
+| SonarQube Cloud: the project `morgunovtech_mac-update` (automatic analysis, no token here) and its GitHub App on this repository | sonarcloud.io; GitHub → Settings → Applications | delete the project on sonarcloud.io, remove the repository from the app's installation |
 
 `mac-update uninstall` on every Mac — and `sudo ~/mac-update/bin/mac-update-helper uninstall` where the helper is installed — then the folders and the job from the table, then `~/mac-update` itself.
 
